@@ -256,6 +256,20 @@ fn copia_sync_matches_rsync_on_every_shape() {
     );
 }
 
+/// Pick a non-empty regular file under `dst` to perturb by 1 byte.
+fn find_victim(dst: &Path) -> Option<PathBuf> {
+    fs::read_dir(dst)
+        .expect("read dst")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+                && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
+        })
+}
+
 /// copia verify must agree with rsync's own content comparison — in BOTH
 /// directions. Agreeing only when trees match would be satisfied by a verifier
 /// that always says "identical".
@@ -285,16 +299,7 @@ fn copia_verify_agrees_with_rsync_checksum_both_ways() {
 
         // 2. Perturb one byte WITHOUT changing size, and both must say differ.
         //    Equal size is the point: a size+mtime check would miss it.
-        let victim = fs::read_dir(&dst)
-            .expect("read dst")
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| {
-                fs::symlink_metadata(p)
-                    .map(|m| m.is_file())
-                    .unwrap_or(false)
-                    && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
-            });
+        let victim = find_victim(&dst);
         if let Some(v) = victim {
             let mut body = fs::read(&v).expect("read victim");
             let before = body.len();
@@ -349,4 +354,36 @@ fn the_harness_can_see_a_symlink_divergence() {
          content, so every comparison in this file is blind to the defect it exists to catch"
     );
     fs::remove_dir_all(&base).ok();
+}
+
+/// Anti-vacuity: every fixture shape in SHAPES must yield a perturbable file so
+/// the 1-byte same-size edit check cannot silently skip nested trees.
+#[test]
+fn every_shape_has_a_perturbable_victim_file() {
+    let mut missing = Vec::new();
+    for shape in SHAPES {
+        let base = tmp(&format!("victim-{shape}"));
+        build_fixture(shape, &base);
+        if find_victim(&base).is_none() {
+            missing.push(*shape);
+        }
+        fs::remove_dir_all(&base).ok();
+    }
+    assert!(
+        missing.is_empty(),
+        "perturbation check silently skipped shape(s) with no top-level file: {missing:?}"
+    );
+}
+
+/// Fail-closed oracle: if rsync itself fails (non-zero exit), rsync_says_identical
+/// must panic rather than treating empty stdout as "identical".
+#[test]
+#[should_panic(expected = "rsync")]
+fn rsync_says_identical_panics_on_rsync_error() {
+    assert!(have_rsync(), "rsync must be installed");
+    let base = tmp("rsync-err");
+    let missing_src = base.join("does-not-exist");
+    let dst = base.join("dst");
+    fs::create_dir_all(&dst).expect("mkdir dst");
+    let _ = rsync_says_identical(&missing_src, &dst);
 }
