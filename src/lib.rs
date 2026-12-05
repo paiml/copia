@@ -87,3 +87,38 @@ pub use protocol::{
 };
 pub use signature::{BlockSignature, Signature, SignatureTable};
 pub use sync::{CopiaSync, Sync, SyncBuilder, SyncConfig, SyncStats};
+
+#[cfg(test)]
+mod dev_deps_hygiene {
+    /// Dev-dependency hygiene: keep unused duplicate crates and plotting
+    /// backends out of `[dev-dependencies]` so every `cargo test` build stays
+    /// lean and duplicate-free.
+    #[test]
+    fn dev_dependencies_avoid_unused_rand_and_criterion_plotters() {
+        let manifest = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        )
+        .unwrap();
+        let dev_section = manifest
+            .split("[dev-dependencies]")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(
+            !dev_section
+                .lines()
+                .any(|l| l.trim_start().starts_with("rand =")),
+            "unused `rand = \"0.8\"` in [dev-dependencies] duplicates rand/rand_core/rand_chacha/getrandom"
+        );
+        let criterion_line = dev_section
+            .lines()
+            .find(|l| l.trim_start().starts_with("criterion ="))
+            .unwrap();
+        assert!(
+            criterion_line.contains("default-features = false"),
+            "criterion in [dev-dependencies] should set `default-features = false` to avoid compiling plotters on every `cargo test`: {criterion_line}"
+        );
+    }
+}
