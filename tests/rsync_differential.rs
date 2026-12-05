@@ -75,28 +75,26 @@ fn write(root: &Path, rel: &str, body: &[u8]) {
 /// fail for reasons unrelated to what it is testing.
 fn describe(root: &Path) -> Vec<String> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut items: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let entries = fs::read_dir(dir).expect("read_dir during tree describe");
+        let mut items: Vec<_> = entries
+            .map(|e| e.expect("dir entry during tree describe").path())
+            .collect();
         items.sort();
         for p in items {
             let rel = p
                 .strip_prefix(root)
-                .unwrap_or(&p)
+                .expect("strip_prefix during tree describe")
                 .to_string_lossy()
                 .to_string();
-            let Ok(md) = fs::symlink_metadata(&p) else {
-                continue;
-            };
+            let md = fs::symlink_metadata(&p).expect("symlink_metadata during tree describe");
             if md.file_type().is_symlink() {
-                let target = fs::read_link(&p).unwrap_or_default();
+                let target = fs::read_link(&p).expect("read_link during tree describe");
                 out.push(format!("symlink\t{rel}\t{}", target.display()));
             } else if md.is_dir() {
                 out.push(format!("dir\t{rel}"));
                 walk(root, &p, out);
             } else {
-                let body = fs::read(&p).unwrap_or_default();
+                let body = fs::read(&p).expect("read file during tree describe");
                 out.push(format!("file\t{rel}\t{}", blake3::hash(&body).to_hex()));
             }
         }
@@ -137,6 +135,8 @@ fn copia_to(src: &Path, dst: &Path) {
 
 /// rsync's verdict on whether two trees already match, by CONTENT.
 /// Empty itemised output means nothing would change — the trees agree.
+/// Fails closed (panics) if rsync itself exits non-zero so a broken invocation
+/// can never report empty stdout as "identical".
 fn rsync_says_identical(src: &Path, dst: &Path) -> bool {
     let out = Command::new("rsync")
         .args(["-a", "--checksum", "--dry-run", "--itemize-changes"])
@@ -144,6 +144,12 @@ fn rsync_says_identical(src: &Path, dst: &Path) -> bool {
         .arg(format!("{}/", dst.display()))
         .output()
         .expect("spawn rsync");
+    assert!(
+        out.status.success(),
+        "rsync checksum dry-run failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().is_empty()
 }
 
@@ -256,18 +262,29 @@ fn copia_sync_matches_rsync_on_every_shape() {
     );
 }
 
-/// Pick a non-empty regular file under `dst` to perturb by 1 byte.
+/// Recursively pick the first non-empty regular file under `dst` (without
+/// following symlinks) to perturb by 1 byte.
 fn find_victim(dst: &Path) -> Option<PathBuf> {
-    fs::read_dir(dst)
+    let mut items: Vec<_> = fs::read_dir(dst)
         .expect("read dst")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| m.is_file())
-                .unwrap_or(false)
-                && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
-        })
+        .map(|e| e.expect("dir entry").path())
+        .collect();
+    items.sort();
+    for p in items {
+        let md = fs::symlink_metadata(&p).expect("symlink_metadata");
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        if md.is_file() && md.len() > 0 {
+            return Some(p);
+        }
+        if md.is_dir() {
+            if let Some(found) = find_victim(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// copia verify must agree with rsync's own content comparison — in BOTH
@@ -299,8 +316,10 @@ fn copia_verify_agrees_with_rsync_checksum_both_ways() {
 
         // 2. Perturb one byte WITHOUT changing size, and both must say differ.
         //    Equal size is the point: a size+mtime check would miss it.
-        let victim = find_victim(&dst);
-        if let Some(v) = victim {
+        let v = find_victim(&dst).unwrap_or_else(|| {
+            panic!("shape `{shape}` had no perturbable regular file (vacuous check)")
+        });
+        {
             let mut body = fs::read(&v).expect("read victim");
             let before = body.len();
             body[0] ^= 0xFF;
@@ -381,9 +400,9 @@ fn every_shape_has_a_perturbable_victim_file() {
 #[should_panic(expected = "rsync")]
 fn rsync_says_identical_panics_on_rsync_error() {
     assert!(have_rsync(), "rsync must be installed");
-    let base = tmp("rsync-err");
-    let missing_src = base.join("does-not-exist");
-    let dst = base.join("dst");
+    let base = tempfile::tempdir().expect("tempdir");
+    let missing_src = base.path().join("does-not-exist");
+    let dst = base.path().join("dst");
     fs::create_dir_all(&dst).expect("mkdir dst");
     let _ = rsync_says_identical(&missing_src, &dst);
 }

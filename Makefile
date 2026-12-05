@@ -47,7 +47,7 @@ coverage:
 # CLI + SSH shims are covered by integration; NO bin/ exclusion.
 coverage-check:
 	cargo llvm-cov nextest --lib --bins --tests --features cli --no-cfg-coverage --lcov --output-path target/copia-lcov.info
-	@awk -F'[:,]' '/^DA:/{t++; if($$3>0)c++} END{p=(c/t)*100; printf "DA-line coverage: %.2f%%\n", p; if(p<95){print "FAIL: below the 95% floor"; exit 1}}' target/copia-lcov.info
+	@awk -F'[:,]' '/^DA:/{t++; if($$3>0)c++} END{if(t==0){print "FAIL: 0 DA lines in lcov"; exit 1} p=(c/t)*100; printf "DA-line coverage: %.2f%%\n", p; if(p<95){print "FAIL: below the 95% floor"; exit 1}}' target/copia-lcov.info
 
 # =============================================================================
 # TIER 3: On-Merge (Exhaustive validation)
@@ -112,7 +112,13 @@ bench-compare:
 # the binding registry against source and report proof levels (expect L5), then
 # run the falsification tests that encode each contract's predictions (L2).
 contracts:
-	@for c in contracts/*-v1.yaml; do pv validate "$$c" || exit 1; done
+	@checked=0; for c in contracts/*.yaml; do \
+		[ -f "$$c" ] || continue; \
+		[ "$$(basename "$$c")" = "binding.yaml" ] && continue; \
+		pv validate "$$c" || exit 1; \
+		checked=$$((checked + 1)); \
+	done; \
+	[ "$$checked" -gt 0 ] || { echo "FAIL: 0 contracts validated" >&2; exit 1; }
 	@echo "== Lean 4 proofs (L4) =="; for l in lean/*.lean; do lean "$$l" || exit 1; done
 	@echo "== proof levels (expect L5) =="; pv proof-status contracts/ --binding contracts/binding.yaml
 	cargo test --features cli --test contract_falsification --test e2e_bidir --test e2e_hub --test integration_all
