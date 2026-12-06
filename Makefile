@@ -2,7 +2,7 @@
 # Three-Tier Testing Methodology
 
 .PHONY: contracts bench bench-baseline bench-compare coverage coverage-check
-.PHONY: all build test test-fast lint fmt clean tier1 tier2 tier3 coverage bench doc
+.PHONY: all build test test-fast lint lint-no-nightly-binary fmt clean tier1 tier2 tier3 coverage bench doc
 
 # Default target
 all: tier2
@@ -17,7 +17,11 @@ tier1: fmt-check check clippy
 test-fast: ## Fast lib tests only
 	cargo test --lib
 
-lint: clippy fmt-check ## Run all linters
+lint: clippy fmt-check lint-no-nightly-binary ## Run all linters
+
+lint-no-nightly-binary: ## Verify no stale nightly binary release publishing (R297)
+	bash scripts/lint-no-nightly-binary.sh --self-test
+	bash scripts/lint-no-nightly-binary.sh
 
 check:
 	cargo check --all-features
