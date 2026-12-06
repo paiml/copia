@@ -41,6 +41,7 @@ jobs:
       # remote paths; they skip gracefully if unavailable (which would drop below
       # the floor and fail — by design).
       coverage_min: "95.0"
+      runs_on: '["self-hosted","clean-room","X64"]'
     secrets: inherit
 
   # Benchmarks: compile + smoke-run the criterion suite (async transfer engine)
