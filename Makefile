@@ -1,7 +1,7 @@
 # Copia Makefile - Iron Lotus + Certeza Quality Framework
 # Three-Tier Testing Methodology
 
-.PHONY: contracts bench bench-baseline bench-compare coverage coverage-check
+.PHONY: contracts contracts-lint bench bench-baseline bench-compare coverage coverage-check
 .PHONY: all build test test-fast lint fmt clean tier1 tier2 tier3 coverage bench doc
 
 # Default target
@@ -108,10 +108,19 @@ bench-compare:
 # PROVABLE CONTRACTS
 # =============================================================================
 
+# Validate provable-contracts schema, lint gates, and obligation bindings (pv >= 0.76).
+contracts-lint:
+	@command -v pv >/dev/null 2>&1 || { echo "ERROR: pv not installed (install provable-contracts-cli >= 0.76)" >&2; exit 1; }
+	@pv lint --help 2>&1 | awk 'BEGIN { ok = 0 } /Usage: pv lint/ { ok = 1; exit } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76 (not pipe viewer)" >&2; exit 1; }
+	@pv --version 2>&1 | awk 'BEGIN { ok = 0 } { if (match($$0, /[0-9]+\.[0-9]+/)) { split(substr($$0, RSTART, RLENGTH), v, "."); if (v[1] + 0 > 0 || v[2] + 0 >= 76) ok = 1; exit } } END { exit (ok ? 0 : 1) }' || { echo "ERROR: pv must be provable-contracts-cli >= 0.76" >&2; exit 1; }
+	@test -d contracts || { echo "ERROR: contracts/ directory not found" >&2; exit 1; }
+	@pv lint contracts
+	@pv obligations --gate .
+
 # Validate every contract's schema, machine-check the Lean (L4) proofs, verify
 # the binding registry against source and report proof levels (expect L5), then
 # run the falsification tests that encode each contract's predictions (L2).
-contracts:
+contracts: contracts-lint
 	@for c in contracts/*-v1.yaml; do pv validate "$$c" || exit 1; done
 	@echo "== Lean 4 proofs (L4) =="; for l in lean/*.lean; do lean "$$l" || exit 1; done
 	@echo "== proof levels (expect L5) =="; pv proof-status contracts/ --binding contracts/binding.yaml
