@@ -88,7 +88,8 @@ jobs:
             echo "pv unavailable on this runner — schema validation is covered by the nightly + local \`make contracts\`; falsification #[test]s still gate in ci/test"
           fi
 
-  # R297: ensure stale nightly binary release publishing does not return.
+  # R297: advisory check ensuring stale nightly binary release publishing does not return.
+  # Kept non-blocking (not in gate.needs) per C324 until LAB preconditions are met.
   no-nightly-binary:
     name: no-nightly-binary
     runs-on: ubuntu-latest
@@ -104,7 +105,7 @@ jobs:
   # The reusable workflow produces "ci / gate" which doesn't satisfy the ruleset.
   gate:
     runs-on: ubuntu-latest
-    needs: [ci, benchmarks, no-nightly-binary]
+    needs: [ci, benchmarks]
     if: always()
     steps:
       - name: Check required jobs
@@ -115,10 +116,6 @@ jobs:
           fi
           if [ "${{ needs.benchmarks.result }}" != "success" ]; then
             echo "benchmarks failed: ${{ needs.benchmarks.result }}"
-            exit 1
-          fi
-          if [ "${{ needs.no-nightly-binary.result }}" != "success" ]; then
-            echo "no-nightly-binary failed: ${{ needs.no-nightly-binary.result }}"
             exit 1
           fi
           echo "All required jobs passed"

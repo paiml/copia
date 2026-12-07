@@ -2,14 +2,19 @@
 # lint-no-nightly-binary.sh — falsifier banning stale nightly binary release publishing
 # (R297).
 #
-# Scans `.github/workflows/` and `scripts/` under a repository root and fails if any file
-# re-introduces nightly binary build/prerelease/install/tag rules:
-#   - `tag_name: nightly` (GitHub Release actions such as softprops/action-gh-release)
-#   - `gh release (create|upload|edit|delete) ... nightly`
+# Scans `.github/workflows/`, `.github/actions/` (when present), and `scripts/` under a
+# repository root (joining backslash line continuations) and fails on static patterns
+# that re-introduce nightly binary build/prerelease/install/tag rules:
+#   - `tag_name: nightly*` or `tag: nightly*` (GitHub Release actions)
+#   - `gh release (create|upload|edit|delete|download) ... nightly`
+#   - `git tag ... nightly` or `git push ... nightly`
 #   - `releases/tags/nightly` or `releases/download/nightly`
 #   - `refs/tags/nightly` or `git/ref(s)/tags/nightly`
-#   - `-nightly-(linux|darwin|macos|windows|x86_64|aarch64)` binary artifact names
+#   - `-nightly-(linux|darwin|macos|windows|x86_64|aarch64|${{)` binary artifact names
 #   - `nightly binary built is hard requirement` (even in comments)
+#
+# Scope note: static pattern lint only; dynamic values constructed via shell variables
+# are outside static line-scanner scope.
 #
 # Explicitly ALLOWED:
 #   - `dtolnay/rust-toolchain@nightly`, `cargo +nightly`, `rustup toolchain install nightly`
@@ -48,46 +53,71 @@ scan_file() {
   fi
 
   awk -v file="$file" '
-    BEGIN { bad = 0 }
-    {
-      low = tolower($0)
+    function check_line(line, lno,    low) {
+      low = tolower(line)
       if (low ~ /nightly[ \t]+binary[ \t]+built[ \t]+is[ \t]+hard[ \t]+requirement/) {
-        printf "FAIL %s:%d: stale nightly-binary hard-requirement claim (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: stale nightly-binary hard-requirement claim (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
       if (low ~ /^[ \t]*#/) {
-        next
+        return
       }
-      if (low ~ /tag_name:[ \t]*["\047]?nightly["\047]?([ \t]|$|#)/) {
-        printf "FAIL %s:%d: nightly release tag_name is banned (R297)\n", file, NR > "/dev/stderr"
+      if (low ~ /(^|[^a-z0-9_-])(tag_name|tag):[ \t]*["\047]?nightly(-[^"'\'' \t#]+)?["\047]?([ \t]|$|#)/) {
+        printf "FAIL %s:%d: nightly release tag/tag_name is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
-      if (low ~ /gh[ \t]+release[ \t]+(create|upload|edit|delete)([ \t]|$).*nightly/) {
-        printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, NR > "/dev/stderr"
+      if (low ~ /gh[ \t]+release[ \t]+(create|upload|edit|delete|download)([ \t]|$).*nightly/) {
+        printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, lno > "/dev/stderr"
+        bad = 1
+      }
+      if (low ~ /git[ \t]+(tag|push)([ \t]|$).*([ \t:\/"'\'']|^)nightly([ \t"'\''#;&|]|$)/) {
+        printf "FAIL %s:%d: nightly git tag/push command is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
       if (low ~ /releases\/(tags|download)\/nightly([\/"'\'' \t]|$)/) {
-        printf "FAIL %s:%d: nightly release URL/API path is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly release URL/API path is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
       if (low ~ /(refs\/tags\/nightly|git\/refs?\/tags\/nightly)([\/"'\'' \t\^\{]|$)/) {
-        printf "FAIL %s:%d: nightly git tag ref manipulation is banned (R297)\n", file, NR > "/dev/stderr"
+        printf "FAIL %s:%d: nightly git tag ref manipulation is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
-      if (low ~ /-nightly-(linux|darwin|macos|windows|x86_64|aarch64)/) {
-        printf "FAIL %s:%d: nightly binary artifact naming is banned (R297)\n", file, NR > "/dev/stderr"
+      if (low ~ /-nightly-(linux|darwin|macos|windows|x86_64|aarch64|\$\{\{)/) {
+        printf "FAIL %s:%d: nightly binary artifact naming is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
     }
-    END { exit bad }
+    BEGIN { bad = 0; buf = ""; buf_lno = 0 }
+    {
+      raw = $0
+      if (buf == "") {
+        buf_lno = NR
+      }
+      if (raw ~ /\\[ \t]*$/) {
+        sub(/\\[ \t]*$/, " ", raw)
+        buf = buf raw
+        next
+      }
+      full = buf raw
+      buf = ""
+      check_line(full, buf_lno)
+    }
+    END {
+      if (buf != "") {
+        check_line(buf, buf_lno)
+      }
+      exit bad
+    }
   ' "$file"
 }
 
 scan_root() {
   local root="$1"
   local wf_dir="$root/.github/workflows"
+  local actions_dir="$root/.github/actions"
   local scripts_dir="$root/scripts"
   local wf_scanned=0
+  local action_scanned=0
   local script_scanned=0
   local violations=0
   local rc=0
@@ -116,6 +146,20 @@ scan_root() {
     return 2
   fi
 
+  if [ -d "$actions_dir" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      action_scanned=$((action_scanned + 1))
+      rc=0
+      scan_file "$f" || rc=$?
+      if [ "$rc" -eq 2 ]; then
+        return 2
+      elif [ "$rc" -ne 0 ]; then
+        violations=$((violations + 1))
+      fi
+    done < <(find "$actions_dir" \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \) | LC_ALL=C sort)
+  fi
+
   if [ -d "$scripts_dir" ]; then
     while IFS= read -r f; do
       [ -n "$f" ] || continue
@@ -134,7 +178,7 @@ scan_root() {
     done < <(find "$scripts_dir" -type f | LC_ALL=C sort)
   fi
 
-  echo "lint-no-nightly-binary: scanned $wf_scanned workflow(s) and $script_scanned script(s), $violations failing file(s)"
+  echo "lint-no-nightly-binary: scanned $wf_scanned workflow(s), $action_scanned action file(s), and $script_scanned script(s), $violations failing file(s)"
   if [ "$violations" -gt 0 ]; then
     return 1
   fi
@@ -265,6 +309,49 @@ EOF
   mkdir -p "$SELF_TEST_TMP/missing"
   assert_case "missing-workflows-dir" 2 "$SELF_TEST_TMP/missing"
 
+  # 13. tag: nightly (ncipollo/release-action) -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-tag-key/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - uses: ncipollo/release-action@v1\n        with:\n          tag: nightly\n' \
+    > "$SELF_TEST_TMP/bad-tag-key/.github/workflows/release.yml"
+  assert_case "bad-tag-key-nightly" 1 "$SELF_TEST_TMP/bad-tag-key"
+
+  # 14. git tag -f nightly && git push -f origin nightly -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-git-tag/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: git tag -f nightly && git push -f origin nightly\n' \
+    > "$SELF_TEST_TMP/bad-git-tag/.github/workflows/release.yml"
+  assert_case "bad-git-tag-nightly" 1 "$SELF_TEST_TMP/bad-git-tag"
+
+  # 15. tag_name: nightly-${{ github.run_id }} -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-tag-suffix/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v3\n        with:\n          tag_name: nightly-${{ github.run_id }}\n' \
+    > "$SELF_TEST_TMP/bad-tag-suffix/.github/workflows/release.yml"
+  assert_case "bad-tag-name-nightly-suffix" 1 "$SELF_TEST_TMP/bad-tag-suffix"
+
+  # 16. matrix artifact name copia-nightly-${{ matrix.target }}.tar.gz -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-matrix-artifact/.github/workflows"
+  printf 'jobs:\n  b:\n    steps:\n      - name: copia-nightly-${{ matrix.target }}.tar.gz\n' \
+    > "$SELF_TEST_TMP/bad-matrix-artifact/.github/workflows/build.yml"
+  assert_case "bad-matrix-nightly-artifact" 1 "$SELF_TEST_TMP/bad-matrix-artifact"
+
+  # 17. gh release download nightly -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-gh-download/.github/workflows"
+  printf 'jobs:\n  i:\n    steps:\n      - run: gh release download nightly -p "*.tar.gz"\n' \
+    > "$SELF_TEST_TMP/bad-gh-download/.github/workflows/install.yml"
+  assert_case "bad-gh-release-download-nightly" 1 "$SELF_TEST_TMP/bad-gh-download"
+
+  # 18. Backslash-continued gh release command -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-backslash/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: |\n          gh release create \\\n            nightly artifacts/*\n' \
+    > "$SELF_TEST_TMP/bad-backslash/.github/workflows/release.yml"
+  assert_case "bad-backslash-continuation" 1 "$SELF_TEST_TMP/bad-backslash"
+
+  # 19. Violation inside .github/actions/ composite action -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-action/.github/workflows" "$SELF_TEST_TMP/bad-action/.github/actions/pub"
+  printf 'name: CI\non: push\n' > "$SELF_TEST_TMP/bad-action/.github/workflows/ci.yml"
+  printf 'runs:\n  using: composite\n  steps:\n    - run: gh release upload nightly bin.tar.gz\n' \
+    > "$SELF_TEST_TMP/bad-action/.github/actions/pub/action.yml"
+  assert_case "bad-composite-action-nightly" 1 "$SELF_TEST_TMP/bad-action"
+
   cleanup_self_test
   trap - EXIT
 
@@ -272,7 +359,7 @@ EOF
     echo "lint-no-nightly-binary: self-test FAILED ($failures case(s))" >&2
     return 1
   fi
-  echo "lint-no-nightly-binary: all 12 self-test cases passed"
+  echo "lint-no-nightly-binary: all 19 self-test cases passed"
   return 0
 }
 
