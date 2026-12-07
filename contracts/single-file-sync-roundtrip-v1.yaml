@@ -34,7 +34,7 @@ proof_obligations:
   - type: invariant
     property: "Parse dispatch"
     formal: "parse tags host:path as Remote and local/Windows-drive paths as Local"
-    applies_to: FileLocation::parse
+    applies_to: parse_dispatch
   - type: invariant
     property: "Direction dispatch"
     formal: "run_sync picks the one supported direction; remote->remote errors"

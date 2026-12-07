@@ -39,7 +39,7 @@ proof_obligations:
   - type: invariant
     property: "find-output parse relativization"
     formal: "parse_remote_find_output strips './', drops empty entries, sorts"
-    applies_to: parse_remote_find_output
+    applies_to: find_parse_relativization
 
 falsification_tests:
   - id: FALSIFY-PULL-001
