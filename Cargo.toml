@@ -115,8 +115,23 @@ overflow-checks = false
 lto = "fat"
 incremental = false
 
+# Dev/test RAM diet (CB-2130..CB-2132): avoid full-DWARF (`debug = 2`) and
+# incremental cache peak RSS during local and CI dev/test builds while
+# preserving `panic = "abort"` on dev and default debug/overflow checks.
 [profile.dev]
 panic = "abort"
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.test.package."*"]
+debug = 0
 
 [[bench]]
 name = "benchmarks"
