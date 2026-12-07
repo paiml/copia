@@ -194,7 +194,9 @@ fn build_fixture(shape: &str, root: &Path) {
             write(root, "dash-leading/-weird.txt", b"dash");
         }
         "large-file" => {
-            write(root, "big.bin", &vec![3u8; 3 * 1024 * 1024]);
+            // > 2x the 256 KiB streaming chunk and non-aligned; exercises multi-chunk
+            // sync and full-content hashing without allocating 3 MiB per fixture/read.
+            write(root, "big.bin", &vec![3u8; 512 * 1024 + 123]);
         }
         other => panic!("unknown fixture shape: {other}"),
     }
