@@ -2,8 +2,9 @@
 # lint-no-nightly-binary.sh — falsifier banning stale nightly binary release publishing
 # (R297).
 #
-# Scans `.github/workflows/`, `.github/actions/` (when present), and `scripts/` under a
-# repository root (joining backslash line continuations) and fails on static patterns
+# Scans `.github/workflows/`, `.github/actions/` (when present), `scripts/`, and the
+# top-level `Makefile` (when present) under a repository root (joining backslash line
+# continuations) and fails on static patterns
 # that re-introduce nightly binary build/prerelease/install/tag rules:
 #   - `tag_name: nightly*` or `tag: nightly*` (GitHub Release actions)
 #   - `gh release (create|upload|edit|delete|download) ... nightly`
@@ -14,7 +15,8 @@
 #   - `nightly binary built is hard requirement` (even in comments)
 #
 # Scope note: static pattern lint only; dynamic values constructed via shell variables
-# are outside static line-scanner scope.
+# are outside static line-scanner scope. Files outside the roots above (other top-level
+# scripts, docs, nested Makefiles) are NOT scanned.
 #
 # Explicitly ALLOWED:
 #   - `dtolnay/rust-toolchain@nightly`, `cargo +nightly`, `rustup toolchain install nightly`
@@ -60,11 +62,12 @@ scan_file() {
   local rc=0
   "${LINT_AWK:-awk}" -v file="$file" '
     # True when some occurrence of command `cre` has, in its own command segment
-    # (cut at ; & |, with whitespace-containing quoted strings such as --notes
-    # text removed), a token matching `tre`. Keeps unrelated "nightly" later on
-    # the line (another command, a notes string) from matching.
+    # (quoted strings containing whitespace or ; & | such as --notes text are
+    # removed first, then the segment is cut at ; & |), a token matching `tre`.
+    # Keeps unrelated "nightly" later on the line (another command, a notes
+    # string) from matching.
     # Walks quotes left to right (pairing each opening quote with its own
-    # close) and drops quoted strings that contain whitespace.
+    # close) and drops quoted strings that contain whitespace or ; & |.
     function strip_spaced_quotes(s,    out, q, j, c) {
       out = ""
       while (match(s, /["\047]/)) {
@@ -76,7 +79,7 @@ scan_file() {
           return out q s
         }
         c = substr(s, 1, j - 1)
-        out = out ((c ~ /[ \t]/) ? " " : (q c q))
+        out = out ((c ~ /[ \t;&|]/) ? " " : (q c q))
         s = substr(s, j + 1)
       }
       return out s
@@ -84,11 +87,12 @@ scan_file() {
     function cmd_has_tok(low, cre, tre,    rest, s) {
       while (match(low, cre)) {
         rest = substr(low, RSTART + RLENGTH)
-        s = rest
+        # Strip quoted text FIRST: a ; & | inside quotes (--notes "a; b")
+        # must not cut the segment before the real tag token.
+        s = strip_spaced_quotes(rest)
         if (match(s, /[;&|]/)) {
           s = substr(s, 1, RSTART - 1)
         }
-        s = strip_spaced_quotes(s)
         if ((" " s " ") ~ tre) {
           return 1
         }
@@ -247,7 +251,19 @@ scan_root() {
     done < <(find "$scripts_dir" \( -type f -o -type l \) | LC_ALL=C sort)
   fi
 
-  echo "lint-no-nightly-binary: scanned $wf_scanned workflow(s), $action_scanned action file(s), and $script_scanned script(s), $violations failing file(s)"
+  local make_scanned=0
+  if [ -e "$root/Makefile" ] && [ -z "$(skip_link "$root/Makefile")" ]; then
+    make_scanned=1
+    rc=0
+    scan_file "$root/Makefile" || rc=$?
+    if [ "$rc" -ge 2 ]; then
+      return "$rc"
+    elif [ "$rc" -ne 0 ]; then
+      violations=$((violations + 1))
+    fi
+  fi
+
+  echo "lint-no-nightly-binary: scanned $wf_scanned workflow(s), $action_scanned action file(s), $script_scanned script(s), and $make_scanned Makefile(s), $violations failing file(s)"
   if [ "$violations" -gt 0 ]; then
     return 1
   fi
@@ -495,6 +511,22 @@ EOF
   printf '#!/bin/sh\nexit 2\n' > "$SELF_TEST_TMP/awk-err-bin/awk"
   chmod +x "$SELF_TEST_TMP/awk-err-bin/awk"
   LINT_AWK="$SELF_TEST_TMP/awk-err-bin/awk" assert_case "awk-error-is-scanner-error" 3 "$SELF_TEST_TMP/awk-err"
+
+  # 30. A quoted ; & | must not cut the segment before the tag -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-quoted-delim/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: gh release create --notes "a; b" nightly\n      - run: gh release create --notes "x|y" nightly\n' \
+    > "$SELF_TEST_TMP/bad-quoted-delim/.github/workflows/release.yml"
+  assert_case "bad-quoted-delimiter-in-notes" 1 "$SELF_TEST_TMP/bad-quoted-delim"
+  mkdir -p "$SELF_TEST_TMP/bad-quoted-amp/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: git tag -m "a&&b" nightly\n' \
+    > "$SELF_TEST_TMP/bad-quoted-amp/.github/workflows/release.yml"
+  assert_case "bad-quoted-ampersand-git-tag" 1 "$SELF_TEST_TMP/bad-quoted-amp"
+
+  # 31. Top-level Makefile is scanned -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-makefile/.github/workflows"
+  printf 'name: CI\non: push\n' > "$SELF_TEST_TMP/bad-makefile/.github/workflows/ci.yml"
+  printf 'publish:\n\tgh release upload nightly bin.tar.gz\n' > "$SELF_TEST_TMP/bad-makefile/Makefile"
+  assert_case "bad-makefile-nightly" 1 "$SELF_TEST_TMP/bad-makefile"
 
   cleanup_self_test
   trap - EXIT

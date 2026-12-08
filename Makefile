@@ -22,6 +22,7 @@ lint: clippy fmt-check lint-no-nightly-binary ## Run all linters
 lint-no-nightly-binary: ## Verify no stale nightly binary release publishing (R297)
 	bash scripts/lint-no-nightly-binary.sh --self-test
 	bash scripts/lint-no-nightly-binary.sh
+	bash scripts/check-glibc-floor.sh --self-test
 
 check:
 	cargo check --all-features
