@@ -1,0 +1,91 @@
+# Glibc floor — the Linux build that pins the declared floor and checks it.
+#
+# Carried over from the deleted nightly workflow (R297) with every publishing
+# step removed: no release, no tag, no upload. It only builds and verifies.
+# No other workflow on main builds against an explicit glibc version or reads
+# the artifact's GLIBC_ symbols, so without this the floor goes unchecked.
+#
+# Not on any PR or merge-queue path: schedule and manual trigger only.
+#
+# Why the floor is declared, not inherited: when the runner image rolled
+# 22.04 -> 24.04 the floor moved 2.35 -> 2.39 with no change on our side and
+# the binary stopped running on lambda-labs and intel (both glibc 2.35). The
+# cause was pidfd_getpid/pidfd_spawnp@GLIBC_2.39 in Rust std. Building through
+# cargo-zigbuild against `...-gnu.2.28` declares the floor in this repo; zig
+# supplies 2.28 stubs so std falls back to the older spawn path.
+
+name: Glibc floor
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  glibc-floor:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu   # cross-compiled through zig from x86_64
+    runs-on: [self-hosted, clean-room]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Checkout provable-contracts (path dep)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: paiml/provable-contracts
+          path: provable-contracts
+
+      - name: Symlink provable-contracts for Cargo path deps
+        run: ln -sfn "$GITHUB_WORKSPACE/provable-contracts" "$GITHUB_WORKSPACE/../provable-contracts"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c  # stable @ 2026-08-23
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install zig + cargo-zigbuild
+        run: |
+          set -euo pipefail
+          pip install ziglang --quiet
+          cargo install cargo-zigbuild --locked
+
+      - name: Build release binary (declared glibc floor)
+        run: cargo zigbuild --release --features cli --target ${{ matrix.target }}.2.28
+
+      - name: Glibc floor — the artifact must run on the FLEET, not just on the runner
+        # FLEET_GLIBC_MAX is the OLDEST glibc any fleet machine runs (measured
+        # 2026-08-23: lambda-labs 2.35, intel 2.35, gx10 2.39). Raise it only
+        # when the oldest machine is upgraded, never to make a red build green.
+        # FALSIFIABLE: set it to 2.30 and this step must fail, because Rust std
+        # needs 2.34 regardless.
+        env:
+          FLEET_GLIBC_MAX: "2.35"
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/copia"
+          test -x "$BIN" || { echo "no binary at $BIN"; exit 1; }
+          # objdump -T on the host binutils may not know the aarch64 ELF
+          # format; readelf reads any ELF. Use objdump when it works, else readelf.
+          if syms=$(objdump -T "$BIN" 2>/dev/null) && [ -n "$syms" ]; then :; else
+            syms=$(readelf -W --dyn-syms "$BIN")
+          fi
+          need=$(printf '%s\n' "$syms" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+                 | sed 's/GLIBC_//' | sort -uV | tail -1)
+          [ -n "$need" ] || { echo "could not read any GLIBC_ symbol — refusing to guess"; exit 1; }
+          echo "binary requires glibc $need; fleet floor is $FLEET_GLIBC_MAX"
+          highest=$(printf '%s\n%s\n' "$need" "$FLEET_GLIBC_MAX" | sort -V | tail -1)
+          if [ "$highest" != "$FLEET_GLIBC_MAX" ]; then
+            echo "::error::glibc floor rose to $need, above the fleet's $FLEET_GLIBC_MAX."
+            echo "This binary will not RUN on the machines that install it."
+            printf '%s\n' "$syms" | grep "GLIBC_$need" | sort -u
+            exit 1
+          fi
