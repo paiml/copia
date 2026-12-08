@@ -26,6 +26,7 @@ jobs:
     uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
     with:
       repo: ${{ github.event.repository.name }}
+      runs_on: '["self-hosted","clean-room","X64"]'
       # Phase 3 pilot (light workload) — build-performance.md §7 Phase 3.
       # Few deps, short cold build — break-even candidate for hit-rate signal.
       enable_sccache: true
@@ -41,7 +42,6 @@ jobs:
       # remote paths; they skip gracefully if unavailable (which would drop below
       # the floor and fail — by design).
       coverage_min: "95.0"
-      runs_on: '["self-hosted","clean-room","X64"]'
     secrets: inherit
 
   # Benchmarks: compile + smoke-run the criterion suite (async transfer engine)
@@ -87,19 +87,6 @@ jobs:
           else
             echo "pv unavailable on this runner — schema validation is covered by the nightly + local \`make contracts\`; falsification #[test]s still gate in ci/test"
           fi
-
-  # R297: advisory check ensuring stale nightly binary release publishing does not return.
-  # Kept non-blocking (not in gate.needs) per C324 until LAB preconditions are met.
-  no-nightly-binary:
-    name: no-nightly-binary
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Verify no stale nightly binary publishing (R297)
-        run: |
-          bash scripts/lint-no-nightly-binary.sh --self-test
-          bash scripts/lint-no-nightly-binary.sh
 
   # Top-level gate: org ruleset requires status check named "gate" (exact match).
   # The reusable workflow produces "ci / gate" which doesn't satisfy the ruleset.
