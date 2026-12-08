@@ -101,9 +101,12 @@ run_self_test() {
   local bin="$t/copia"
   printf 'ELF' > "$bin"
 
-  # Stub writer: name, exit status, text printed on stdout.
+  # Stub writer: name, exit status, text printed on stdout. The text goes to a
+  # data file byte-for-byte and the stub cats it, so the stub is plain /bin/sh
+  # (dash-safe) and never depends on bash-only %q quoting.
   stub() {
-    printf '#!/bin/sh\nprintf "%%s" %q\nexit %s\n' "$3" "$2" > "$t/$1"
+    printf '%s' "$3" > "$t/$1.out"
+    printf '#!/bin/sh\ncat "%s"\nexit %s\n' "$t/$1.out" "$2" > "$t/$1"
     chmod +x "$t/$1"
   }
   local ok_syms=$'0000 DF *UND* GLIBC_2.2.5 memcpy\n0000 DF *UND* GLIBC_2.34 __libc_start_main\n0000 DF *UND* GLIBC_2.17 clock_gettime\n'
@@ -133,6 +136,8 @@ run_self_test() {
   }
 
   assert_case "floor-ok" 0 FLEET_GLIBC_MAX=2.35 OBJDUMP="$t/objdump-ok" READELF="$t/readelf-fail"
+  # need == max is inside the floor (2.34 == 2.34 in ok_syms): must stay exit 0
+  assert_case "floor-equal-boundary" 0 FLEET_GLIBC_MAX=2.34 OBJDUMP="$t/objdump-ok" READELF="$t/readelf-fail"
   assert_case "above-floor" 1 FLEET_GLIBC_MAX=2.35 OBJDUMP="$t/objdump-high" READELF="$t/readelf-fail"
   assert_case "falsifier-2.30" 1 FLEET_GLIBC_MAX=2.30 OBJDUMP="$t/objdump-ok" READELF="$t/readelf-fail"
   assert_case "no-symbols" 3 FLEET_GLIBC_MAX=2.35 OBJDUMP="$t/objdump-none" READELF="$t/readelf-none"

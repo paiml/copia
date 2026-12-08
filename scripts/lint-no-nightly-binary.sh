@@ -30,7 +30,8 @@
 # Exit codes:
 #   0  clean (at least 1 workflow scanned, 0 violations)
 #   1  violation found (or self-test failed)
-#   2  usage error, missing workflow directory, unreadable file, or anti-vacuity (0 files)
+#   2  usage error, missing workflow directory, unreadable file, find failure, or
+#      anti-vacuity (0 files)
 #   3  scanner error (awk exited with something other than 0 or 1)
 #
 # Symlinks are followed when they point at a regular file; dangling links and
@@ -117,7 +118,7 @@ scan_file() {
         printf "FAIL %s:%d: nightly binary gh release command is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
-      if (cmd_has_tok(low, "git[ \t]+(tag|push)([ \t]|$)", "[ \t:/\"\047+]nightly[\"\047]?[ \t#:]")) {
+      if (cmd_has_tok(low, "git[ \t]+(tag|push)([ \t]|$)", "[ \t:/\"\047+]nightly([-.][^ \t\"\047]*)?[\"\047]?[ \t#:]")) {
         printf "FAIL %s:%d: nightly git tag/push command is banned (R297)\n", file, lno > "/dev/stderr"
         bad = 1
       }
@@ -181,6 +182,23 @@ skip_link() {
   fi
 }
 
+# Prints the sorted output of find (arguments passed through) or returns 2 when
+# find exits non-zero. find's status is captured before sorting: a failing find
+# must not hide behind a pipeline or a `done < <(...)` loop, where pipefail does
+# not reach the loop. LINT_FIND overrides find for the self-test.
+list_files() {
+  local raw="" sorted=""
+  if ! raw=$("${LINT_FIND:-find}" "$@"); then
+    echo "lint-no-nightly-binary: find failed (exit non-zero) under: ${1:-?}" >&2
+    return 2
+  fi
+  if ! sorted=$(printf '%s\n' "$raw" | LC_ALL=C sort); then
+    echo "lint-no-nightly-binary: sort failed for: ${1:-?}" >&2
+    return 2
+  fi
+  printf '%s\n' "$sorted"
+}
+
 scan_root() {
   local root="$1"
   local wf_dir="$root/.github/workflows"
@@ -193,12 +211,16 @@ scan_root() {
   local rc=0
   local f=""
   local base=""
+  local files=""
 
   if [ ! -d "$wf_dir" ]; then
     echo "lint-no-nightly-binary: workflows directory not found: $wf_dir" >&2
     return 2
   fi
 
+  if ! files=$(list_files "$wf_dir" -maxdepth 1 \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' \)); then
+    return 2
+  fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -z "$(skip_link "$f")" ] || continue
@@ -210,7 +232,7 @@ scan_root() {
     elif [ "$rc" -ne 0 ]; then
       violations=$((violations + 1))
     fi
-  done < <(find "$wf_dir" -maxdepth 1 \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' \) | LC_ALL=C sort)
+  done <<< "$files"
 
   if [ "$wf_scanned" -eq 0 ]; then
     echo "lint-no-nightly-binary: anti-vacuity failure: 0 workflow files found in $wf_dir" >&2
@@ -218,6 +240,9 @@ scan_root() {
   fi
 
   if [ -d "$actions_dir" ]; then
+    if ! files=$(list_files "$actions_dir" \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \)); then
+      return 2
+    fi
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       [ -z "$(skip_link "$f")" ] || continue
@@ -229,10 +254,13 @@ scan_root() {
       elif [ "$rc" -ne 0 ]; then
         violations=$((violations + 1))
       fi
-    done < <(find "$actions_dir" \( -type f -o -type l \) \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' \) | LC_ALL=C sort)
+    done <<< "$files"
   fi
 
   if [ -d "$scripts_dir" ]; then
+    if ! files=$(list_files "$scripts_dir" \( -type f -o -type l \)); then
+      return 2
+    fi
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       # Exclude only this script at its own path, not any same-named file.
@@ -248,7 +276,7 @@ scan_root() {
       elif [ "$rc" -ne 0 ]; then
         violations=$((violations + 1))
       fi
-    done < <(find "$scripts_dir" \( -type f -o -type l \) | LC_ALL=C sort)
+    done <<< "$files"
   fi
 
   local make_scanned=0
@@ -527,6 +555,26 @@ EOF
   printf 'name: CI\non: push\n' > "$SELF_TEST_TMP/bad-makefile/.github/workflows/ci.yml"
   printf 'publish:\n\tgh release upload nightly bin.tar.gz\n' > "$SELF_TEST_TMP/bad-makefile/Makefile"
   assert_case "bad-makefile-nightly" 1 "$SELF_TEST_TMP/bad-makefile"
+
+  # 32. git tag -f nightly-<suffix> (suffixed tag, as the gh release rule covers) -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-git-tag-suffix/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: git tag -f nightly-2026\n' \
+    > "$SELF_TEST_TMP/bad-git-tag-suffix/.github/workflows/release.yml"
+  assert_case "bad-git-tag-nightly-suffix" 1 "$SELF_TEST_TMP/bad-git-tag-suffix"
+
+  # 33. git push origin nightly-$GITHUB_RUN_ID (suffixed push target) -> exit 1
+  mkdir -p "$SELF_TEST_TMP/bad-git-push-suffix/.github/workflows"
+  printf 'jobs:\n  r:\n    steps:\n      - run: git push origin nightly-$GITHUB_RUN_ID\n' \
+    > "$SELF_TEST_TMP/bad-git-push-suffix/.github/workflows/release.yml"
+  assert_case "bad-git-push-nightly-suffix" 1 "$SELF_TEST_TMP/bad-git-push-suffix"
+
+  # 34. find exits non-zero while listing the workflows directory -> exit 2 (hard error,
+  #     not a silent empty or partial scan)
+  mkdir -p "$SELF_TEST_TMP/find-err/.github/workflows" "$SELF_TEST_TMP/find-err-bin"
+  printf 'name: CI\non: push\n' > "$SELF_TEST_TMP/find-err/.github/workflows/ci.yml"
+  printf '#!/bin/sh\nexit 1\n' > "$SELF_TEST_TMP/find-err-bin/find"
+  chmod +x "$SELF_TEST_TMP/find-err-bin/find"
+  LINT_FIND="$SELF_TEST_TMP/find-err-bin/find" assert_case "find-error-is-hard-error" 2 "$SELF_TEST_TMP/find-err"
 
   cleanup_self_test
   trap - EXIT
