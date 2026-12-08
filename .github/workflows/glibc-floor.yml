@@ -78,7 +78,10 @@ jobs:
           if syms=$(objdump -T "$BIN" 2>/dev/null) && [ -n "$syms" ]; then :; else
             syms=$(readelf -W --dyn-syms "$BIN")
           fi
-          need=$(printf '%s\n' "$syms" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+          # A grep miss (no GLIBC_ symbols) is exit 1; under pipefail that would abort
+          # the assignment before the diagnostic below. Tolerate only exit 1 (any
+          # other grep status still fails); the empty-check below fails the miss.
+          need=$(printf '%s\n' "$syms" | { grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || [ "$?" -eq 1 ]; } \
                  | sed 's/GLIBC_//' | sort -uV | tail -1)
           [ -n "$need" ] || { echo "could not read any GLIBC_ symbol — refusing to guess"; exit 1; }
           echo "binary requires glibc $need; fleet floor is $FLEET_GLIBC_MAX"
