@@ -1,10 +1,10 @@
 //! Filesystem + remote metadata discovery for the quick check, plus the mtime
 //! preservation helpers that keep it stable across runs.
 
-use super::plan::{is_excluded, FileMeta, MetaMap};
+use super::plan::{glob_match, is_excluded, FileMeta, MetaMap};
 use super::reconcile::{FileType, Fingerprint, FpMap};
 use super::transfer::discover_local_files;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// blake3-fingerprint one local path (streaming — never loads a >1GiB file into
@@ -107,20 +107,12 @@ fn read_dir_paths(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> 
     Ok(rd.map(|e| e.map(|de| de.path())).collect())
 }
 
-fn classify_local_entry(
-    root: &Path,
-    path: PathBuf,
-    meta: &std::fs::Metadata,
-    dirs: &mut Vec<PathBuf>,
-    out: &mut Discovery,
-) {
+fn classify_local_entry(root: &Path, path: &Path, meta: &std::fs::Metadata, out: &mut Discovery) {
     let ft = meta.file_type();
     // `symlink_metadata` does not follow symlinks, so a symlink-to-directory
     // reports `is_symlink() == true` and `is_dir() == false` and is recorded as
     // a link entry rather than walked into.
-    if ft.is_dir() {
-        dirs.push(path);
-    } else if ft.is_symlink() || ft.is_file() {
+    if ft.is_symlink() || ft.is_file() {
         match path.strip_prefix(root) {
             Ok(rel) => {
                 out.meta.insert(
@@ -146,12 +138,53 @@ fn classify_local_entry(
     }
 }
 
-fn is_path_excluded(root: &Path, path: &Path, excludes: &[String]) -> bool {
-    !excludes.is_empty()
-        && path
-            .strip_prefix(root)
-            .ok()
-            .is_some_and(|rel| is_excluded(rel, excludes))
+fn component_matches(pat: &str, rel: &Path) -> bool {
+    rel.components().any(|comp| match comp {
+        Component::Normal(c) => glob_match(pat, &c.to_string_lossy()),
+        _ => false,
+    })
+}
+
+/// True only when a slash-free exclude pattern (after stripping trailing `/`)
+/// matches a `Component::Normal` of `rel`. Slash-bearing patterns such as
+/// `sub/skip` do NOT match `sub/skip/x.txt` in `plan::is_excluded`, so
+/// directories must never be pruned on slash-bearing patterns.
+fn is_dir_prunable(rel: &Path, excludes: &[String]) -> bool {
+    excludes.iter().any(|raw| {
+        let pat = raw.trim_end_matches('/');
+        !pat.is_empty() && !pat.contains('/') && component_matches(pat, rel)
+    })
+}
+
+fn process_one_entry<S>(
+    root: &Path,
+    path: PathBuf,
+    excludes: &[String],
+    stat_path: &mut S,
+    dirs: &mut Vec<PathBuf>,
+    out: &mut Discovery,
+) where
+    S: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+{
+    let rel = path.strip_prefix(root).ok();
+    if rel.is_some_and(|r| is_dir_prunable(r, excludes)) {
+        return;
+    }
+    let meta = match stat_path(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            if !rel.is_some_and(|r| is_excluded(r, excludes)) {
+                eprintln!("Warning: cannot stat {}: {e}", path.display());
+                out.omitted = out.omitted.saturating_add(1);
+            }
+            return;
+        }
+    };
+    if meta.file_type().is_dir() {
+        dirs.push(path);
+    } else if !rel.is_some_and(|r| is_excluded(r, excludes)) {
+        classify_local_entry(root, &path, &meta, out);
+    }
 }
 
 fn process_dir_entries<S>(
@@ -166,20 +199,10 @@ fn process_dir_entries<S>(
     S: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
 {
     for entry in entries {
-        let Ok(path) = entry else {
-            if let Err(e) = entry {
-                eprintln!("Warning: directory entry error in {}: {e}", dir.display());
-            }
-            out.omitted = out.omitted.saturating_add(1);
-            continue;
-        };
-        if is_path_excluded(root, &path, excludes) {
-            continue;
-        }
-        match stat_path(&path) {
-            Ok(meta) => classify_local_entry(root, path, &meta, dirs, out),
+        match entry {
+            Ok(path) => process_one_entry(root, path, excludes, stat_path, dirs, out),
             Err(e) => {
-                eprintln!("Warning: cannot stat {}: {e}", path.display());
+                eprintln!("Warning: directory entry error in {}: {e}", dir.display());
                 out.omitted = out.omitted.saturating_add(1);
             }
         }
@@ -200,7 +223,12 @@ where
     let mut dirs = vec![root.to_path_buf()];
 
     while let Some(dir) = dirs.pop() {
-        if dir != root && is_path_excluded(root, &dir, excludes) {
+        if dir != root
+            && dir
+                .strip_prefix(root)
+                .ok()
+                .is_some_and(|rel| is_dir_prunable(rel, excludes))
+        {
             continue;
         }
         let entries = match read_entries(&dir) {
@@ -285,29 +313,30 @@ fn shell_escape_dollar_single(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
+fn is_find_name_prunable(pat: &str) -> bool {
+    !pat.is_empty() && !pat.contains('/') && !pat.contains('[') && !pat.contains('\\')
+}
+
 /// Build the remote `find` shell command with `LC_ALL=C` (for deterministic
-/// English diagnostics) and `-prune` clauses for `--exclude` patterns so
-/// excluded unreadable directories are never entered on the remote host.
+/// English diagnostics) and `-prune` clauses for slash-free `--exclude`
+/// patterns without `[` or `\` (so `find -name` semantics match
+/// `plan::glob_match`). Slash-bearing and bracket/backslash patterns are
+/// filtered in `parse_remote_meta_output` via `plan::is_excluded`.
 pub fn build_remote_find_cmd(remote_root: &str, excludes: &[String]) -> String {
     let escaped_root = shell_escape_dollar_single(remote_root);
-    let mut clauses = Vec::new();
-    for raw in excludes {
-        let pat = raw.trim_end_matches('/');
-        if pat.is_empty() {
-            continue;
-        }
-        if pat.contains('/') {
-            let esc = shell_escape_dollar_single(&format!("./{pat}"));
-            clauses.push(format!("-path $'{esc}'"));
-        } else {
-            let esc = shell_escape_dollar_single(pat);
-            clauses.push(format!("-name $'{esc}'"));
-        }
-    }
+    let clauses: Vec<String> = excludes
+        .iter()
+        .map(|raw| raw.trim_end_matches('/'))
+        .filter(|pat| is_find_name_prunable(pat))
+        .map(|pat| format!("-name $'{}'", shell_escape_dollar_single(pat)))
+        .collect();
     let prune = if clauses.is_empty() {
         String::new()
     } else {
-        format!("\\( {} \\) -prune -o ", clauses.join(" -o "))
+        format!(
+            "! -path . -type d \\( {} \\) -prune -o ",
+            clauses.join(" -o ")
+        )
     };
     format!(
         "cd $'{escaped_root}' || exit 2; LC_ALL=C find . {prune}! -type d -printf '%y\\t%s\\t%T@\\t%p\\0'"
@@ -550,14 +579,186 @@ mod tests {
         assert!(interpret_remote_listing("h", "/r", None, b"", b"killed", &[]).is_err());
     }
 
+    #[cfg(unix)]
+    struct ModeGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_find_cmd(
+        base: &Path,
+        excludes: &[String],
+        drop_to_nobody: bool,
+    ) -> (Option<i32>, Discovery) {
+        use std::os::unix::process::CommandExt;
+
+        let cmd = build_remote_find_cmd(&base.to_string_lossy(), excludes);
+        let mut proc = std::process::Command::new("bash");
+        proc.arg("-c").arg(&cmd);
+        if drop_to_nobody {
+            proc.uid(65534).gid(65534);
+        }
+        let out = proc.output().expect("run bash find command");
+        let disc = interpret_remote_listing(
+            "local",
+            &base.to_string_lossy(),
+            out.status.code(),
+            &out.stdout,
+            &out.stderr,
+            excludes,
+        )
+        .unwrap();
+        (out.status.code(), disc)
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn stage_agreement_fixture(base: &Path) {
+        for dir in ["secret", "sub/skip", ".hidden", "q", "build", "a", "[a-z]"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for (rel, body) in [
+            ("keep.txt", b"ok".as_slice()),
+            ("secret/hidden.txt", b"no"),
+            ("sub/skip/x.txt", b"stay"),
+            ("sub/foo.o", b"obj"),
+            ("sub/bar.txt", b"bar"),
+            (".hidden/inside.txt", b"dot"),
+            ("q/in_q.txt", b"one"),
+            ("build/out.txt", b"bld"),
+            ("a/letter.txt", b"ltr"),
+            ("[a-z]/literal.txt", b"lit"),
+        ] {
+            std::fs::write(base.join(rel), body).unwrap();
+        }
+        for dir in [
+            "", "secret", "sub", "sub/skip", ".hidden", "q", "build", "a", "[a-z]",
+        ] {
+            set_mode(&base.join(dir), 0o755);
+        }
+        for rel in [
+            "keep.txt",
+            "secret/hidden.txt",
+            "sub/skip/x.txt",
+            "sub/foo.o",
+            "sub/bar.txt",
+            ".hidden/inside.txt",
+            "q/in_q.txt",
+            "build/out.txt",
+            "a/letter.txt",
+            "[a-z]/literal.txt",
+        ] {
+            set_mode(&base.join(rel), 0o644);
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_local_remote_agree(base: &Path, pat: &str, drop_to_nobody: bool) -> Discovery {
+        let excludes = vec![pat.to_string()];
+        let local = discover_local_with_meta(base, &excludes).unwrap();
+        let (code, remote) = run_find_cmd(base, &excludes, drop_to_nobody);
+        assert_eq!(code, Some(0), "remote find failed for exclude {pat:?}");
+        assert_eq!(local.omitted, 0, "local omitted for exclude {pat:?}");
+        assert_eq!(remote.omitted, 0, "remote omitted for exclude {pat:?}");
+        assert_eq!(
+            local.meta, remote.meta,
+            "local vs remote mismatch for exclude {pat:?}"
+        );
+        local
+    }
+
+    #[cfg(unix)]
+    fn assert_dot_and_qmark_do_not_prune_root(base: &Path, drop_to_nobody: bool) {
+        let hidden = base.join(".hidden");
+        set_mode(&hidden, 0o000);
+        let restore_hidden = ModeGuard {
+            path: hidden,
+            mode: 0o755,
+        };
+        let (dot_code, dot_disc) = run_find_cmd(base, &[".*".to_string()], drop_to_nobody);
+        assert_eq!(dot_code, Some(0));
+        assert_eq!(dot_disc.omitted, 0);
+        assert!(dot_disc.meta.contains_key(Path::new("keep.txt")));
+        assert!(!dot_disc.meta.contains_key(Path::new(".hidden/inside.txt")));
+
+        let q_dir = base.join("q");
+        set_mode(&q_dir, 0o000);
+        let restore_q = ModeGuard {
+            path: q_dir,
+            mode: 0o755,
+        };
+        let (both_code, both_disc) =
+            run_find_cmd(base, &[".*".to_string(), "?".to_string()], drop_to_nobody);
+        assert_eq!(both_code, Some(0));
+        assert_eq!(both_disc.omitted, 0);
+        assert!(both_disc.meta.contains_key(Path::new("keep.txt")));
+        assert!(!both_disc.meta.contains_key(Path::new(".hidden/inside.txt")));
+        assert!(!both_disc.meta.contains_key(Path::new("q/in_q.txt")));
+
+        drop(restore_hidden);
+        let (q_code, q_disc) = run_find_cmd(base, &["?".to_string()], drop_to_nobody);
+        assert_eq!(q_code, Some(0));
+        assert_eq!(q_disc.omitted, 0);
+        assert!(q_disc.meta.contains_key(Path::new("keep.txt")));
+        assert!(!q_disc.meta.contains_key(Path::new("q/in_q.txt")));
+        drop(restore_q);
+    }
+
+    #[cfg(unix)]
+    fn assert_all_pattern_agreements(base: &Path, drop_to_nobody: bool) {
+        let sub_skip = assert_local_remote_agree(base, "sub/skip", drop_to_nobody);
+        assert!(sub_skip.meta.contains_key(Path::new("sub/skip/x.txt")));
+
+        let sub_obj = assert_local_remote_agree(base, "sub/*.o", drop_to_nobody);
+        assert!(!sub_obj.meta.contains_key(Path::new("sub/foo.o")));
+        assert!(sub_obj.meta.contains_key(Path::new("sub/bar.txt")));
+
+        let lead_slash = assert_local_remote_agree(base, "/build", drop_to_nobody);
+        assert!(lead_slash.meta.contains_key(Path::new("build/out.txt")));
+
+        let bracket = assert_local_remote_agree(base, "[a-z]", drop_to_nobody);
+        assert!(bracket.meta.contains_key(Path::new("a/letter.txt")));
+        assert!(!bracket.meta.contains_key(Path::new("[a-z]/literal.txt")));
+
+        let slash_dir = assert_local_remote_agree(base, "secret/", drop_to_nobody);
+        assert!(!slash_dir.meta.contains_key(Path::new("secret/hidden.txt")));
+        assert!(slash_dir.meta.contains_key(Path::new("keep.txt")));
+    }
+
     #[test]
     #[cfg(unix)]
     fn build_remote_find_cmd_prunes_excluded_unreadable_dirs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let plain_cmd = build_remote_find_cmd("/data/src", &[]);
         assert!(plain_cmd.contains("LC_ALL=C find . ! -type d"));
         assert!(!plain_cmd.contains("-prune"));
+
+        // Slash-bearing, bracket, and backslash patterns must never generate -prune clauses.
+        for non_prunable in ["sub/skip", "sub/*.o", "/build", "[a-z]", "a\\b", ""] {
+            let cmd = build_remote_find_cmd("/data/src", &[non_prunable.to_string()]);
+            assert!(
+                !cmd.contains("-prune"),
+                "pattern {non_prunable:?} must not emit -prune: {cmd}"
+            );
+            assert!(
+                !cmd.contains("-path $'./"),
+                "pattern {non_prunable:?} must not emit -path prune: {cmd}"
+            );
+        }
 
         let base = std::env::temp_dir().join(format!(
             "copia-find-prune-{}-{}",
@@ -568,42 +769,63 @@ mod tests {
                 .unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("secret")).unwrap();
-        std::fs::create_dir_all(base.join("sub/skip")).unwrap();
-        std::fs::write(base.join("keep.txt"), b"ok").unwrap();
-        std::fs::write(base.join("secret/hidden.txt"), b"no").unwrap();
-        std::fs::write(base.join("sub/skip/x.txt"), b"no").unwrap();
-        std::fs::set_permissions(base.join("secret"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        stage_agreement_fixture(&base);
 
+        // Enforce chmod 000 on `secret` (dropping bash to uid/gid 65534 under uid 0).
+        let secret = base.join("secret");
+        set_mode(&secret, 0o000);
+        let restore_secret = ModeGuard {
+            path: secret.clone(),
+            mode: 0o755,
+        };
+        let drop_to_nobody = std::fs::read_dir(&secret).is_ok();
+
+        // Positive control: without excluding `secret`, remote find hits permission denied (exit 1, omitted >= 1).
+        let (unexcl_code, unexcl_disc) = run_find_cmd(&base, &[], drop_to_nobody);
+        assert_eq!(unexcl_code, Some(1));
+        assert!(unexcl_disc.omitted >= 1);
+
+        // With `secret/` excluded and `sub/skip` (slash-bearing) present:
+        // `secret` is pruned (exit 0, omitted 0), while `sub/skip/x.txt` is NOT pruned.
         let excludes = vec![String::new(), "secret/".to_string(), "sub/skip".to_string()];
         let cmd = build_remote_find_cmd(&base.to_string_lossy(), &excludes);
-        assert!(cmd.contains("-name $'secret'"));
-        assert!(cmd.contains("-path $'./sub/skip'"));
-        assert!(cmd.contains("-prune"));
+        assert!(cmd.contains("! -path . -type d \\( -name $'secret' \\) -prune -o "));
+        assert!(!cmd.contains("-path $'./sub/skip'"));
+        let (code, disc) = run_find_cmd(&base, &excludes, drop_to_nobody);
+        assert_eq!(code, Some(0));
+        assert_eq!(disc.omitted, 0);
+        assert!(disc.meta.contains_key(Path::new("keep.txt")));
+        assert!(disc.meta.contains_key(Path::new("sub/skip/x.txt")));
+        assert!(!disc.meta.contains_key(Path::new("secret/hidden.txt")));
 
-        let out = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&cmd)
-            .output()
-            .expect("run bash find command");
-        let _ =
-            std::fs::set_permissions(base.join("secret"), std::fs::Permissions::from_mode(0o755));
-        let disc = interpret_remote_listing(
-            "local",
-            &base.to_string_lossy(),
-            out.status.code(),
-            &out.stdout,
-            &out.stderr,
-            &excludes,
+        drop(restore_secret);
+        assert_dot_and_qmark_do_not_prune_root(&base, drop_to_nobody);
+        assert_all_pattern_agreements(&base, drop_to_nobody);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn assert_slash_exclude_suppresses_stat_err(base: &Path) {
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let sub_fail = base.join("sub/statfail.txt");
+        std::fs::write(&sub_fail, b"fail").unwrap();
+        let slash_excl = walk_local_meta_with(
+            base,
+            &["unreadable".to_string(), "sub/statfail.txt".to_string()],
+            read_dir_paths,
+            |p| {
+                if p == sub_fail {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected slash-excluded stat failure",
+                    ));
+                }
+                std::fs::symlink_metadata(p)
+            },
         )
         .unwrap();
-        assert_eq!(out.status.code(), Some(0));
-        assert_eq!(disc.omitted, 0);
-        assert_eq!(disc.meta.len(), 1);
-        assert!(disc.meta.contains_key(&PathBuf::from("keep.txt")));
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(slash_excl.omitted, 0);
+        assert!(slash_excl.meta.contains_key(Path::new("good.txt")));
+        assert!(!slash_excl.meta.contains_key(Path::new("sub/statfail.txt")));
     }
 
     #[test]
@@ -694,6 +916,9 @@ mod tests {
         assert_eq!(excluded.omitted, 0);
         assert_eq!(excluded.meta.len(), 1);
         assert!(excluded.meta.contains_key(&PathBuf::from("good.txt")));
+
+        // Slash-bearing exclude does NOT prune before stat, yet still suppresses stat Err on matched path.
+        assert_slash_exclude_suppresses_stat_err(&base);
 
         let _ = std::fs::remove_dir_all(&base);
     }

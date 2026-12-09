@@ -71,11 +71,29 @@ const fn should_execute_deletes(delete_count: usize, omitted: usize, failed: u64
 }
 
 fn omission_error(omitted: usize, delete_vetoed: bool) -> Box<dyn std::error::Error> {
-    if delete_vetoed {
-        format!("{omitted} source entry/entries omitted (deletions vetoed)").into()
+    let veto_suffix = if delete_vetoed {
+        " (deletions vetoed)"
     } else {
-        format!("{omitted} source entry/entries omitted").into()
+        ""
+    };
+    format!("{omitted} source entry/entries omitted{veto_suffix}").into()
+}
+
+fn were_deletes_vetoed(plan: &SyncPlan, omitted: usize, pre_delete_failed: u64) -> bool {
+    plan.delete_vetoed
+        || (!plan.delete.is_empty()
+            && !should_execute_deletes(plan.delete.len(), omitted, pre_delete_failed))
+}
+
+fn delete_local_files(root: &Path, dels: &[PathBuf], progress: &TransferProgress) -> usize {
+    let mut deleted = 0;
+    for rel in dels {
+        match std::fs::remove_file(root.join(rel)) {
+            Ok(()) => deleted += 1,
+            Err(e) => progress.record_err(&rel.display().to_string(), &format!("delete: {e}")),
+        }
     }
+    deleted
 }
 
 /// Shared early-exit check for dry-run and clean up-to-date runs.
@@ -108,13 +126,17 @@ fn log_delete_veto(plan: &SyncPlan, omitted: usize, failed: u64) {
     }
 }
 
-fn apply_local_deletes(dst: &Path, plan: &SyncPlan, omitted: usize, failed: u64) -> usize {
+fn apply_local_deletes(
+    dst: &Path,
+    plan: &SyncPlan,
+    omitted: usize,
+    progress: &TransferProgress,
+) -> usize {
+    let failed = progress.failed();
     if should_execute_deletes(plan.delete.len(), omitted, failed) {
-        for rel in &plan.delete {
-            let _ = std::fs::remove_file(dst.join(rel));
-        }
-        eprintln!("Deleted {} stale file(s)", plan.delete.len());
-        return plan.delete.len();
+        let deleted = delete_local_files(dst, &plan.delete, progress);
+        eprintln!("Deleted {deleted} stale file(s)");
+        return deleted;
     }
     log_delete_veto(plan, omitted, failed);
     0
@@ -127,11 +149,12 @@ async fn maybe_apply_remote_deletes(
     local_root: &Path,
     plan: &SyncPlan,
     omitted: usize,
-    failed: u64,
+    progress: &TransferProgress,
 ) -> usize {
+    let failed = progress.failed();
     if should_execute_deletes(plan.delete.len(), omitted, failed) {
-        apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
-        return plan.delete.len();
+        return apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete, progress)
+            .await;
     }
     log_delete_veto(plan, omitted, failed);
     0
@@ -173,6 +196,27 @@ fn print_plan(plan: &SyncPlan, omitted: usize, dry_run: bool) {
     }
 }
 
+fn report_outcome(
+    failed: u64,
+    omitted: usize,
+    deletes_vetoed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let veto_suffix = if deletes_vetoed {
+        " (deletions vetoed)"
+    } else {
+        ""
+    };
+    match (failed, omitted) {
+        (0, 0) => Ok(()),
+        (f, 0) => Err(format!("{f} file(s) failed to transfer{veto_suffix}").into()),
+        (0, o) => Err(omission_error(o, deletes_vetoed)),
+        (f, o) => Err(format!(
+            "{f} file(s) failed to transfer, {o} source entry/entries omitted{veto_suffix}"
+        )
+        .into()),
+    }
+}
+
 /// Final report; errors if any file failed to transfer or any source entry was omitted.
 #[allow(clippy::too_many_arguments)]
 fn report(
@@ -181,6 +225,7 @@ fn report(
     plan: &SyncPlan,
     deleted: usize,
     omitted: usize,
+    deletes_vetoed: bool,
     src_desc: &str,
     dst_desc: &str,
     verbose: bool,
@@ -204,14 +249,7 @@ fn report(
     if verbose {
         eprintln!("{src_desc} -> {dst_desc}");
     }
-    match (progress.failed(), omitted) {
-        (0, 0) => Ok(()),
-        (f, 0) => Err(format!("{f} file(s) failed to transfer").into()),
-        (0, o) => Err(omission_error(o, plan.delete_vetoed)),
-        (f, o) => {
-            Err(format!("{f} file(s) failed to transfer, {o} source entry/entries omitted").into())
-        }
-    }
+    report_outcome(progress.failed(), omitted, deletes_vetoed)
 }
 
 /// The `(source, destination)` labels for this direction, as an operator sees
@@ -393,6 +431,8 @@ async fn run_remote(
     );
     join_handles(handles).await;
 
+    let pre_delete_failed = progress.failed();
+    let deletes_vetoed = were_deletes_vetoed(&plan, omitted, pre_delete_failed);
     let deleted = maybe_apply_remote_deletes(
         dir,
         host,
@@ -400,7 +440,7 @@ async fn run_remote(
         local_root,
         &plan,
         omitted,
-        progress.failed(),
+        &progress,
     )
     .await;
     report(
@@ -409,6 +449,7 @@ async fn run_remote(
         &plan,
         deleted,
         omitted,
+        deletes_vetoed,
         &src_desc,
         &dst_desc,
         opts.verbose,
@@ -433,6 +474,49 @@ async fn deliver_pull(
     Ok(size)
 }
 
+async fn delete_remote_push(
+    host: &str,
+    remote_root: &str,
+    dels: &[PathBuf],
+) -> Result<usize, String> {
+    use std::fmt::Write as _;
+    use tokio::io::AsyncWriteExt;
+
+    let mut list = String::new();
+    for rel in dels {
+        let _ = writeln!(list, "{}/{}", remote_root, rel.display());
+    }
+    let mut child = tokio::process::Command::new("ssh")
+        .arg(host)
+        .arg("xargs -d '\\n' rm -f --")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh spawn: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open ssh stdin".to_string())?;
+    let write_res = stdin.write_all(list.as_bytes()).await;
+    drop(stdin);
+
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("ssh wait: {e}"))?;
+    if let Err(e) = write_res {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ssh stdin write: {e} ({})", stderr.trim()));
+    }
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ssh exit {}: {}", out.status, stderr.trim()));
+    }
+    Ok(dels.len())
+}
+
 /// Delete the mirror's stale files. Pull deletes locally; push batches one
 /// `xargs rm` over SSH.
 async fn apply_remote_deletes(
@@ -441,37 +525,20 @@ async fn apply_remote_deletes(
     remote_root: &str,
     local_root: &Path,
     dels: &[PathBuf],
-) {
-    match dir {
-        Dir::Pull => {
-            for rel in dels {
-                let _ = std::fs::remove_file(local_root.join(rel));
+    progress: &TransferProgress,
+) -> usize {
+    let deleted = match dir {
+        Dir::Pull => delete_local_files(local_root, dels, progress),
+        Dir::Push => match delete_remote_push(host, remote_root, dels).await {
+            Ok(n) => n,
+            Err(e) => {
+                progress.record_err("remote-delete", &e);
+                0
             }
-        }
-        Dir::Push => {
-            use std::fmt::Write as _;
-            use tokio::io::AsyncWriteExt;
-            let mut list = String::new();
-            for rel in dels {
-                let _ = writeln!(list, "{}/{}", remote_root, rel.display());
-            }
-            if let Ok(mut child) = tokio::process::Command::new("ssh")
-                .arg(host)
-                .arg("xargs -d '\\n' rm -f --")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(list.as_bytes()).await;
-                    drop(stdin);
-                }
-                let _ = child.wait_with_output().await;
-            }
-        }
-    }
-    eprintln!("Deleted {} stale file(s) on the destination", dels.len());
+        },
+    };
+    eprintln!("Deleted {deleted} stale file(s) on the destination");
+    deleted
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -527,13 +594,16 @@ async fn run_local(
     }
     join_handles(handles).await;
 
-    let deleted = apply_local_deletes(dst, &plan, omitted, progress.failed());
+    let pre_delete_failed = progress.failed();
+    let deletes_vetoed = were_deletes_vetoed(&plan, omitted, pre_delete_failed);
+    let deleted = apply_local_deletes(dst, &plan, omitted, &progress);
     report(
         start,
         &progress,
         &plan,
         deleted,
         omitted,
+        deletes_vetoed,
         &src.display().to_string(),
         &dst.display().to_string(),
         opts.verbose,
@@ -765,6 +835,17 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    async fn call_remote_delete(
+        dir: Dir,
+        base: &Path,
+        plan: &SyncPlan,
+        omitted: usize,
+        prog: &TransferProgress,
+    ) -> usize {
+        maybe_apply_remote_deletes(dir, "no-such-host.invalid", "/r", base, plan, omitted, prog)
+            .await
+    }
+
     #[tokio::test]
     async fn maybe_apply_remote_deletes_vetoes_push_and_pull_without_ssh() {
         let base = std::env::temp_dir().join(format!(
@@ -791,43 +872,50 @@ mod tests {
             ..SyncPlan::default()
         };
 
+        let clean_prog = TransferProgress::new(0);
+        let failed_prog = TransferProgress::new(1);
+        failed_prog.record_err("bad", "io");
+
         // Push direction (remote destination): vetoed on omitted > 0 and on failed > 0 without spawning SSH.
         assert_eq!(
-            maybe_apply_remote_deletes(Dir::Push, "no-such-host.invalid", "/r", &base, &plan, 1, 0)
-                .await,
+            call_remote_delete(Dir::Push, &base, &plan, 1, &clean_prog).await,
             0
         );
         assert_eq!(
-            maybe_apply_remote_deletes(Dir::Push, "no-such-host.invalid", "/r", &base, &plan, 0, 1)
-                .await,
+            call_remote_delete(Dir::Push, &base, &plan, 0, &failed_prog).await,
             0
         );
         assert_eq!(
-            maybe_apply_remote_deletes(
-                Dir::Push,
-                "no-such-host.invalid",
-                "/r",
-                &base,
-                &vetoed_plan,
-                1,
-                0
-            )
-            .await,
+            call_remote_delete(Dir::Push, &base, &vetoed_plan, 1, &clean_prog).await,
             0
         );
 
         // Pull direction (local destination): vetoed on omitted > 0 and on failed > 0; local file preserved.
         assert_eq!(
-            maybe_apply_remote_deletes(Dir::Pull, "no-such-host.invalid", "/r", &base, &plan, 1, 0)
-                .await,
+            call_remote_delete(Dir::Pull, &base, &plan, 1, &clean_prog).await,
             0
         );
         assert_eq!(
-            maybe_apply_remote_deletes(Dir::Pull, "no-such-host.invalid", "/r", &base, &plan, 0, 1)
-                .await,
+            call_remote_delete(Dir::Pull, &base, &plan, 0, &failed_prog).await,
             0
         );
         assert!(victim.exists());
+
+        // Positive control: unvetoed Dir::Pull (omitted=0, failed=0) deletes the local victim.
+        assert_eq!(
+            call_remote_delete(Dir::Pull, &base, &plan, 0, &clean_prog).await,
+            1
+        );
+        assert!(!victim.exists());
+        assert_eq!(clean_prog.failed(), 0);
+
+        // Second unvetoed Dir::Pull on the now-missing file records a delete error and returns 0.
+        let missing_prog = TransferProgress::new(0);
+        assert_eq!(
+            call_remote_delete(Dir::Pull, &base, &plan, 0, &missing_prog).await,
+            0
+        );
+        assert_eq!(missing_prog.failed(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -869,6 +957,47 @@ mod tests {
         assert!(!should_execute_deletes(2, 1, 1));
     }
 
+    fn assert_report_error_variants(
+        clean: &TransferProgress,
+        failed: &TransferProgress,
+        plan: &SyncPlan,
+    ) {
+        let run = |prog, omitted, vetoed| {
+            report(
+                Instant::now(),
+                prog,
+                plan,
+                0,
+                omitted,
+                vetoed,
+                "s",
+                "d",
+                false,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        assert_eq!(run(failed, 0, false), "1 file(s) failed to transfer");
+        assert_eq!(
+            run(failed, 0, true),
+            "1 file(s) failed to transfer (deletions vetoed)"
+        );
+        assert_eq!(run(clean, 1, false), "1 source entry/entries omitted");
+        assert_eq!(
+            run(clean, 1, true),
+            "1 source entry/entries omitted (deletions vetoed)"
+        );
+        assert_eq!(
+            run(failed, 2, false),
+            "1 file(s) failed to transfer, 2 source entry/entries omitted"
+        );
+        assert_eq!(
+            run(failed, 2, true),
+            "1 file(s) failed to transfer, 2 source entry/entries omitted (deletions vetoed)"
+        );
+    }
+
     #[test]
     fn report_and_local_delete_guard_surface_failures_and_omissions() {
         let base = std::env::temp_dir().join(format!(
@@ -890,66 +1019,57 @@ mod tests {
             delete: vec![PathBuf::from("victim.txt")],
             delete_vetoed: false,
         };
-        // Execution-time TOCTOU transfer failure must veto delete and keep victim on disk.
-        assert_eq!(apply_local_deletes(&base, &plan_with_del, 0, 1), 0);
-        assert!(victim.exists());
-
-        let clean = TransferProgress::new(1);
-        clean.record_ok(4);
-        assert!(report(Instant::now(), &clean, &plan_with_del, 0, 0, "s", "d", true).is_ok());
-
-        let failed = TransferProgress::new(1);
-        failed.record_err("bad", "io");
-        let err_fail = report(
-            Instant::now(),
-            &failed,
-            &plan_with_del,
-            0,
-            0,
-            "s",
-            "d",
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err_fail.contains("1 file(s) failed"));
-
-        let err_both = report(
-            Instant::now(),
-            &failed,
-            &plan_with_del,
-            0,
-            2,
-            "s",
-            "d",
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err_both.contains("1 file(s) failed") && err_both.contains("2 source entry"));
-
-        let err_omit = report(
-            Instant::now(),
-            &clean,
-            &plan_with_del,
-            0,
-            1,
-            "s",
-            "d",
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err_omit, "1 source entry/entries omitted");
-
         let vetoed_plan = SyncPlan {
             delete_vetoed: true,
             ..SyncPlan::default()
         };
-        let err_veto = report(Instant::now(), &clean, &vetoed_plan, 0, 1, "s", "d", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err_veto.contains("deletions vetoed"));
+        let empty_plan = SyncPlan::default();
+
+        assert!(were_deletes_vetoed(&vetoed_plan, 1, 0));
+        assert!(were_deletes_vetoed(&plan_with_del, 0, 1));
+        assert!(were_deletes_vetoed(&plan_with_del, 1, 0));
+        assert!(!were_deletes_vetoed(&plan_with_del, 0, 0));
+        assert!(!were_deletes_vetoed(&empty_plan, 1, 0));
+        assert!(!were_deletes_vetoed(&empty_plan, 0, 1));
+
+        let failed = TransferProgress::new(1);
+        failed.record_err("bad", "io");
+
+        // Execution-time TOCTOU transfer failure must veto delete and keep victim on disk.
+        assert_eq!(apply_local_deletes(&base, &plan_with_del, 0, &failed), 0);
+        assert!(victim.exists());
+
+        // Positive control: unvetoed apply_local_deletes removes the victim and records no errors.
+        let clean_del = TransferProgress::new(0);
+        assert_eq!(apply_local_deletes(&base, &plan_with_del, 0, &clean_del), 1);
+        assert!(!victim.exists());
+        assert_eq!(clean_del.failed(), 0);
+
+        // Missing-file remove_file Err returns 0 and increments progress.failed().
+        let missing_prog = TransferProgress::new(0);
+        assert_eq!(
+            apply_local_deletes(&base, &plan_with_del, 0, &missing_prog),
+            0
+        );
+        assert_eq!(missing_prog.failed(), 1);
+
+        let clean = TransferProgress::new(1);
+        clean.record_ok(4);
+        assert!(report(
+            Instant::now(),
+            &clean,
+            &plan_with_del,
+            0,
+            0,
+            false,
+            "s",
+            "d",
+            true
+        )
+        .is_ok());
+
+        assert_report_error_variants(&clean, &failed, &plan_with_del);
+        assert_report_error_variants(&clean, &failed, &vetoed_plan);
 
         let _ = std::fs::remove_dir_all(&base);
     }
