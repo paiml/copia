@@ -240,6 +240,28 @@ fn endpoint_descriptions(
 /// (first sync) yields an empty map, so every source file is new.
 /// Resolve each `?` into a binding BEFORE any await so no error-carrying
 /// temporary is held across it (keeps the future `Send`).
+/// Extract destination metadata while surfacing any destination scan warnings
+/// or omissions. Destination omissions fail safe (an absent destination entry
+/// is never deleted because deletes only target paths observed on destination).
+fn extract_dst_meta(res: Result<Discovery, Box<dyn std::error::Error>>, label: &str) -> MetaMap {
+    match res {
+        Ok(d) => {
+            if d.omitted > 0 {
+                eprintln!(
+                    "Warning: destination scan of {label} omitted {} entry/entries \
+                     (fail-safe: omitted destination paths are never deleted)",
+                    d.omitted
+                );
+            }
+            d.meta
+        }
+        Err(e) => {
+            eprintln!("Note: destination scan of {label} unavailable ({e}); treating as empty");
+            MetaMap::new()
+        }
+    }
+}
+
 async fn discover_both(
     dir: Dir,
     host: &str,
@@ -250,17 +272,18 @@ async fn discover_both(
     match dir {
         Dir::Push => {
             let local = discover_local_with_meta(local_root, excludes)?;
-            let remote = discover_remote_with_meta(host, remote_root, excludes)
-                .await
-                .map(|d| d.meta)
-                .unwrap_or_default();
+            let remote_label = format!("{host}:{remote_root}");
+            let remote = extract_dst_meta(
+                discover_remote_with_meta(host, remote_root, excludes).await,
+                &remote_label,
+            );
             Ok((local, remote))
         }
         Dir::Pull => {
             let remote = discover_remote_with_meta(host, remote_root, excludes).await?;
-            let local = discover_local_with_meta(local_root, excludes)
-                .map(|d| d.meta)
-                .unwrap_or_default();
+            let local_label = local_root.display().to_string();
+            let local =
+                extract_dst_meta(discover_local_with_meta(local_root, excludes), &local_label);
             Ok((remote, local))
         }
     }
@@ -466,9 +489,8 @@ async fn run_local(
         eprintln!("No files found.");
         return Ok(());
     }
-    let dst_meta = discover_local_with_meta(dst, &opts.excludes)
-        .map(|d| d.meta)
-        .unwrap_or_default();
+    let dst_label = dst.display().to_string();
+    let dst_meta = extract_dst_meta(discover_local_with_meta(dst, &opts.excludes), &dst_label);
     let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
     print_plan(&plan, omitted, opts.dry_run);
     if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
@@ -807,6 +829,35 @@ mod tests {
         );
         assert!(victim.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_dst_meta_preserves_map_and_handles_omissions_or_errors() {
+        let mut m = MetaMap::new();
+        m.insert(
+            PathBuf::from("a.txt"),
+            crate::plan::FileMeta { size: 3, mtime: 10 },
+        );
+        let clean = extract_dst_meta(
+            Ok(Discovery {
+                meta: m.clone(),
+                omitted: 0,
+            }),
+            "dst",
+        );
+        assert_eq!(clean, m);
+
+        let with_omit = extract_dst_meta(
+            Ok(Discovery {
+                meta: m.clone(),
+                omitted: 2,
+            }),
+            "dst",
+        );
+        assert_eq!(with_omit, m);
+
+        let err: Result<Discovery, Box<dyn std::error::Error>> = Err("missing".into());
+        assert!(extract_dst_meta(err, "dst").is_empty());
     }
 
     #[test]

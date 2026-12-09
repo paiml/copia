@@ -86,11 +86,16 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 
 /// Result of scanning a tree for sync planning.
 ///
-/// `omitted` is copia's equivalent of rsync's `io_error` bit: any walk error,
-/// stat failure, entry kind that cannot be carried (FIFO/socket/device),
-/// malformed remote listing record, or non-zero remote `find` exit increments
-/// `omitted`. Any non-zero count poisons `--delete` for the entire run, appears
-/// in the summary, and forces a non-zero exit code.
+/// `omitted` is copia's equivalent of rsync's `io_error` bit: any non-excluded
+/// walk error, stat failure, entry kind that cannot be carried
+/// (FIFO/socket/device), malformed/non-UTF-8 remote listing record, or non-zero
+/// remote `find` exit increments `omitted`.
+///
+/// On the **source** side, any non-zero count poisons `--delete` for the entire
+/// run, appears in the summary, and forces a non-zero exit code. On the
+/// **destination** side, omissions are logged and fail safe (an omitted
+/// destination path is never deleted because deletions only target paths
+/// observed on the destination).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Discovery {
     pub meta: MetaMap,
@@ -276,30 +281,56 @@ pub fn interpret_remote_listing(
     }
 }
 
+fn shell_escape_dollar_single(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Build the remote `find` shell command with `LC_ALL=C` (for deterministic
+/// English diagnostics) and `-prune` clauses for `--exclude` patterns so
+/// excluded unreadable directories are never entered on the remote host.
+pub fn build_remote_find_cmd(remote_root: &str, excludes: &[String]) -> String {
+    let escaped_root = shell_escape_dollar_single(remote_root);
+    let mut clauses = Vec::new();
+    for raw in excludes {
+        let pat = raw.trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            let esc = shell_escape_dollar_single(&format!("./{pat}"));
+            clauses.push(format!("-path $'{esc}'"));
+        } else {
+            let esc = shell_escape_dollar_single(pat);
+            clauses.push(format!("-name $'{esc}'"));
+        }
+    }
+    let prune = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("\\( {} \\) -prune -o ", clauses.join(" -o "))
+    };
+    format!(
+        "cd $'{escaped_root}' || exit 2; LC_ALL=C find . {prune}! -type d -printf '%y\\t%s\\t%T@\\t%p\\0'"
+    )
+}
+
 /// List a remote tree with entry kind+size+mtime in one `find -printf` over SSH.
 pub async fn discover_remote_with_meta(
     host: &str,
     remote_root: &str,
     excludes: &[String],
 ) -> Result<Discovery, Box<dyn std::error::Error>> {
-    let escaped = remote_root.replace('\\', "\\\\").replace('\'', "\\'");
-    // %y kind, %s size, %T@ mtime (float secs), %p path — TAB-separated, NUL-terminated.
+    // `! -type d`, NOT `-type f`: symlinks, FIFOs, sockets, and devices must be
+    // surfaced with `%y` so unsupported kinds increment `omitted` instead of
+    // silently disappearing. `LC_ALL=C` guarantees deterministic diagnostics
+    // for `stderr_indicates_walk_error`, `-prune` skips excluded directories
+    // before descent (matching local walk + rsync), and `cd ... || exit 2`
+    // separates missing/unreadable root (exit 2, fatal) from partial `find`
+    // traversal errors (exit 1).
+    let cmd = build_remote_find_cmd(remote_root, excludes);
     let output = tokio::process::Command::new("ssh")
         .arg(host)
-        .arg(format!(
-            // `! -type d`, NOT `-type f`. The previous form enumerated regular
-            // files ONLY, so a symlink, FIFO, socket or device on a remote tree
-            // was invisible to every plan built from this listing — and a
-            // destination missing one read as agreement, the same omission that
-            // made `copia verify` certify a lost FIFO locally.
-            //
-            // Directories are excluded because they are handled separately;
-            // `%y` surfaces entry kind so unsupported kinds (FIFO/socket/device)
-            // set the omission flag instead of silently dropping or failing late.
-            // `cd ... || exit 2` distinguishes missing/unreadable root (exit 2,
-            // fatal) from GNU `find` partial walk errors (exit 1, sets omitted).
-            "cd $'{escaped}' || exit 2; find . ! -type d -printf '%y\\t%s\\t%T@\\t%p\\0'"
-        ))
+        .arg(cmd)
         .output()
         .await?;
     interpret_remote_listing(
@@ -375,8 +406,9 @@ fn parse_remote_record(entry: &[u8], excludes: &[String]) -> RemoteRecord {
 }
 
 /// Parse NUL-terminated `[kind\t]size\tmtime\t./path` records into a [`Discovery`].
-/// Every malformed non-empty record or non-excluded unsupported entry kind
-/// increments `omitted`.
+/// Non-UTF-8 records fail closed as `omitted` (because `--exclude` glob patterns
+/// cannot be evaluated safely against invalid UTF-8 bytes), and every malformed
+/// non-empty record or non-excluded unsupported entry kind increments `omitted`.
 pub fn parse_remote_meta_output(stdout: &[u8], excludes: &[String]) -> Discovery {
     let mut out = Discovery::default();
     for entry in stdout.split(|&b| b == 0) {
@@ -516,6 +548,62 @@ mod tests {
         assert!(interpret_remote_listing("h", "/r", Some(2), b"", b"no such dir", &[]).is_err());
         assert!(interpret_remote_listing("h", "/r", Some(255), b"", b"ssh failed", &[]).is_err());
         assert!(interpret_remote_listing("h", "/r", None, b"", b"killed", &[]).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_remote_find_cmd_prunes_excluded_unreadable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let plain_cmd = build_remote_find_cmd("/data/src", &[]);
+        assert!(plain_cmd.contains("LC_ALL=C find . ! -type d"));
+        assert!(!plain_cmd.contains("-prune"));
+
+        let base = std::env::temp_dir().join(format!(
+            "copia-find-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("secret")).unwrap();
+        std::fs::create_dir_all(base.join("sub/skip")).unwrap();
+        std::fs::write(base.join("keep.txt"), b"ok").unwrap();
+        std::fs::write(base.join("secret/hidden.txt"), b"no").unwrap();
+        std::fs::write(base.join("sub/skip/x.txt"), b"no").unwrap();
+        std::fs::set_permissions(base.join("secret"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+
+        let excludes = vec![String::new(), "secret/".to_string(), "sub/skip".to_string()];
+        let cmd = build_remote_find_cmd(&base.to_string_lossy(), &excludes);
+        assert!(cmd.contains("-name $'secret'"));
+        assert!(cmd.contains("-path $'./sub/skip'"));
+        assert!(cmd.contains("-prune"));
+
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run bash find command");
+        let _ =
+            std::fs::set_permissions(base.join("secret"), std::fs::Permissions::from_mode(0o755));
+        let disc = interpret_remote_listing(
+            "local",
+            &base.to_string_lossy(),
+            out.status.code(),
+            &out.stdout,
+            &out.stderr,
+            &excludes,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(disc.omitted, 0);
+        assert_eq!(disc.meta.len(), 1);
+        assert!(disc.meta.contains_key(&PathBuf::from("keep.txt")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
