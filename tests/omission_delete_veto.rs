@@ -112,7 +112,21 @@ fn unreadable_subdir_vetoes_delete_and_exits_nonzero() {
         if drop_to_nobody {
             cmd.uid(65534).gid(65534);
         }
-        cmd.output().expect("run copia sync")
+        // ETXTBSY (errno 26): a sibling test thread may fork while this thread's
+        // write fd on the freshly staged binary copy is still open, so the child
+        // inherits it and exec fails transiently. Retry briefly; any other error
+        // (or exhausting the retries) still fails the test.
+        let mut attempts = 0;
+        loop {
+            match cmd.output() {
+                Ok(out) => break out,
+                Err(e) if e.raw_os_error() == Some(26) && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("run copia sync: {e:?}"),
+            }
+        }
     };
 
     let out = run_sync(&["sync", "-r", "--delete"]);
