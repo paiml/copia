@@ -181,6 +181,12 @@ fn deleted_count(planned: usize, vetoed: bool, delete: &Result<(), String>) -> O
     delete.as_ref().ok().map(|()| planned)
 }
 
+/// The local delete count for a finished plan: the same rule as the remote
+/// path, so a vetoed local delete reports `Some(0)`, never the planned count.
+fn local_deleted_count(plan: &SyncPlan) -> Option<usize> {
+    deleted_count(plan.delete.len(), plan.delete_vetoed, &Ok(()))
+}
+
 /// The `Complete:` summary line (without its leading newline).
 fn complete_line(
     sent: u64,
@@ -565,7 +571,7 @@ async fn run_local(
         start,
         &progress,
         &plan,
-        Some(plan.delete.len()),
+        local_deleted_count(&plan),
         omitted,
         &src.display().to_string(),
         &dst.display().to_string(),
@@ -913,6 +919,23 @@ mod tests {
         assert!(line.contains("0 deleted"), "{line}");
         assert!(!line.contains("5 deleted"), "{line}");
         assert_eq!(deleted_count(5, false, &Ok(())), Some(5));
+    }
+
+    /// Local path: a vetoed `--delete` removes nothing, so the summary must say
+    /// `0 deleted` even when the plan carries a non-empty delete list.
+    #[test]
+    fn local_vetoed_delete_reports_zero_deleted() {
+        let plan = SyncPlan {
+            delete: vec![PathBuf::from("stale.txt")],
+            delete_vetoed: true,
+            ..SyncPlan::default()
+        };
+        assert_eq!(local_deleted_count(&plan), Some(0));
+        let plan = SyncPlan {
+            delete: vec![PathBuf::from("stale.txt")],
+            ..SyncPlan::default()
+        };
+        assert_eq!(local_deleted_count(&plan), Some(1));
     }
 
     /// Deadlock guard: a child that fills the stderr pipe BEFORE it reads stdin
