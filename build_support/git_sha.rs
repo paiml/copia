@@ -1,25 +1,56 @@
-//! Pure git commit SHA resolution and validation for `build.rs`.
+//! Pure git commit SHA resolution, `.cargo_vcs_info.json` parsing, and Cargo
+//! rerun-hint collection shared by `build.rs` and integration tests (issue #74).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Normalize a candidate git commit SHA.
 ///
-/// Accepts 7 to 40 ASCII hexadecimal characters (after trimming whitespace)
-/// and returns the lowercased value. Rejects empty strings, short prefixes,
-/// non-hex tokens (such as `"unknown"` or `"v0.3.0+no-git"`), and overlong values.
+/// Accepts 7 to 64 ASCII hexadecimal characters (after trimming whitespace,
+/// covering both 40-char SHA-1 and 64-char SHA-256 repositories) and returns
+/// the lowercased value. Rejects empty strings, short prefixes, non-hex tokens
+/// (such as `"unknown"` or `"v0.3.0+no-git"`), and overlong values.
 #[must_use]
 pub fn normalize_sha(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if (7..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(trimmed.to_ascii_lowercase())
     } else {
         None
     }
 }
 
+/// Extract `git.sha1` (or `git.sha256`) from Cargo's `.cargo_vcs_info.json`
+/// without requiring external JSON build dependencies.
+#[must_use]
+pub fn parse_cargo_vcs_info(json: &str) -> Option<String> {
+    for key in ["\"sha1\"", "\"sha256\""] {
+        if let Some(idx) = json.find(key) {
+            let after_key = &json[idx + key.len()..];
+            let after_colon = after_key.trim_start().strip_prefix(':')?;
+            let after_quote = after_colon.trim_start().strip_prefix('"')?;
+            let end = after_quote.find('"')?;
+            if let Some(sha) = normalize_sha(&after_quote[..end]) {
+                return Some(sha);
+            }
+        }
+    }
+    None
+}
+
+/// Read `.cargo_vcs_info.json` from `manifest_dir` if present.
+#[must_use]
+pub fn read_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(manifest_dir.join(".cargo_vcs_info.json")).ok()?;
+    parse_cargo_vcs_info(&content)
+}
+
 /// Resolve the build commit SHA in priority order:
-/// 1. `GIT_COMMIT` (explicit override)
-/// 2. `GIT_SHA` (explicit override)
-/// 3. `git rev-parse HEAD` (supplied by `get_git`, the actual checked-out commit)
-/// 4. `GITHUB_SHA` (CI fallback when `.git` metadata is absent)
+/// 1. `COPIA_GIT_COMMIT` / `COPIA_GIT_SHA` (explicit copia-scoped override)
+/// 2. `get_git()` (`git rev-parse HEAD` verified to have `manifest_dir` as toplevel)
+/// 3. `get_vcs_info()` (`.cargo_vcs_info.json` from published crates.io tarballs)
+/// 4. `GIT_SHA` (explicit fallback when neither local checkout nor `.cargo_vcs_info.json` applies)
+/// 5. `GITHUB_SHA` ONLY when `GITHUB_REPOSITORY` matches `paiml/copia` (never stamps a foreign repo's SHA)
 ///
 /// When none yields a valid hex SHA, returns `Err` if `COPIA_REQUIRE_COMMIT=1`,
 /// otherwise falls back to `Ok("unknown")`.
@@ -27,13 +58,18 @@ pub fn normalize_sha(raw: &str) -> Option<String> {
 /// # Errors
 ///
 /// Returns an error message when `COPIA_REQUIRE_COMMIT=1` and no valid commit
-/// SHA could be resolved from the environment or git.
-pub fn resolve_git_sha<FEnv, FGit>(mut get_env: FEnv, get_git: FGit) -> Result<String, &'static str>
+/// SHA could be resolved.
+pub fn resolve_git_sha<FEnv, FGit, FVcs>(
+    mut get_env: FEnv,
+    get_git: FGit,
+    get_vcs_info: FVcs,
+) -> Result<String, &'static str>
 where
     FEnv: FnMut(&str) -> Option<String>,
     FGit: FnOnce() -> Option<String>,
+    FVcs: FnOnce() -> Option<String>,
 {
-    for var in ["GIT_COMMIT", "GIT_SHA"] {
+    for var in ["COPIA_GIT_COMMIT", "COPIA_GIT_SHA"] {
         if let Some(sha) = get_env(var).and_then(|v| normalize_sha(&v)) {
             return Ok(sha);
         }
@@ -41,13 +77,140 @@ where
     if let Some(sha) = get_git().and_then(|v| normalize_sha(&v)) {
         return Ok(sha);
     }
-    if let Some(sha) = get_env("GITHUB_SHA").and_then(|v| normalize_sha(&v)) {
+    if let Some(sha) = get_vcs_info().and_then(|v| normalize_sha(&v)) {
         return Ok(sha);
+    }
+    if let Some(sha) = get_env("GIT_SHA").and_then(|v| normalize_sha(&v)) {
+        return Ok(sha);
+    }
+    let is_copia_ci = get_env("GITHUB_REPOSITORY")
+        .is_some_and(|repo| repo.trim().eq_ignore_ascii_case("paiml/copia"));
+    if is_copia_ci {
+        if let Some(sha) = get_env("GITHUB_SHA").and_then(|v| normalize_sha(&v)) {
+            return Ok(sha);
+        }
     }
     if get_env("COPIA_REQUIRE_COMMIT").as_deref() == Some("1") {
         return Err(
-            "COPIA_REQUIRE_COMMIT=1 but no valid git commit SHA found via GIT_COMMIT, GIT_SHA, git rev-parse HEAD, or GITHUB_SHA",
+            "COPIA_REQUIRE_COMMIT=1 but no valid git commit SHA found via COPIA_GIT_COMMIT, COPIA_GIT_SHA, local git HEAD, .cargo_vcs_info.json, GIT_SHA, or paiml/copia GITHUB_SHA",
         );
     }
     Ok("unknown".to_string())
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Return `true` only when `manifest_dir` itself is the git repository root
+/// (`git rev-parse --show-toplevel` canonicalizes to `manifest_dir`).
+///
+/// Prevents a vendored or unpacked crate inside an unrelated parent repository
+/// from inheriting that parent repository's commit SHA.
+#[must_use]
+pub fn is_manifest_git_root(manifest_dir: &Path) -> bool {
+    let Some(top_raw) = git_stdout(manifest_dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top_trimmed = top_raw.trim();
+    if top_trimmed.is_empty() {
+        return false;
+    }
+    let Ok(top_canon) = std::fs::canonicalize(top_trimmed) else {
+        return false;
+    };
+    let Ok(manifest_canon) = std::fs::canonicalize(manifest_dir) else {
+        return false;
+    };
+    top_canon == manifest_canon
+}
+
+/// Return `git rev-parse HEAD` only if `manifest_dir` is the git repository root.
+#[must_use]
+pub fn git_head_sha(manifest_dir: &Path) -> Option<String> {
+    if !is_manifest_git_root(manifest_dir) {
+        return None;
+    }
+    git_stdout(manifest_dir, &["rev-parse", "HEAD"]).and_then(|s| normalize_sha(&s))
+}
+
+fn git_path(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let raw = git_stdout(dir, &["rev-parse", "--git-path", rel])?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(dir.join(trimmed))
+}
+
+fn push_unique_existing(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.exists() && !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn push_existing_ancestor_dir(out: &mut Vec<PathBuf>, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(parent) = cur {
+        if parent.exists() {
+            push_unique_existing(out, parent.to_path_buf());
+            return;
+        }
+        cur = parent.parent();
+    }
+}
+
+fn push_symbolic_ref_hints(manifest_dir: &Path, head_path: &Path, paths: &mut Vec<PathBuf>) {
+    let Ok(head_contents) = std::fs::read_to_string(head_path) else {
+        return;
+    };
+    let Some(ref_name) = head_contents.trim().strip_prefix("ref:") else {
+        return;
+    };
+    let Some(ref_path) = git_path(manifest_dir, ref_name.trim()) else {
+        return;
+    };
+    push_unique_existing(paths, ref_path.clone());
+    // Watch nearest existing ancestor dir (e.g. `refs/heads`) so creating a
+    // loose ref after `git pack-refs --all` invalidates build.rs.
+    push_existing_ancestor_dir(paths, &ref_path);
+}
+
+/// Collect existing paths that Cargo should watch via `cargo:rerun-if-changed=`.
+///
+/// Always includes `.cargo_vcs_info.json` if present. When `manifest_dir` is a
+/// git root, watches `HEAD`, `packed-refs`, `logs/HEAD`, the loose symbolic ref
+/// (if present), and the nearest existing ancestor directory of the symbolic
+/// ref (so a commit made after `git pack-refs --all` still triggers a rebuild
+/// when git creates a new loose ref file).
+#[must_use]
+pub fn collect_rerun_paths(manifest_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    push_unique_existing(&mut paths, manifest_dir.join(".cargo_vcs_info.json"));
+
+    if !is_manifest_git_root(manifest_dir) {
+        return paths;
+    }
+
+    let Some(head_path) = git_path(manifest_dir, "HEAD") else {
+        return paths;
+    };
+    push_unique_existing(&mut paths, head_path.clone());
+
+    for rel in ["packed-refs", "logs/HEAD"] {
+        if let Some(p) = git_path(manifest_dir, rel) {
+            push_unique_existing(&mut paths, p);
+        }
+    }
+
+    push_symbolic_ref_hints(manifest_dir, &head_path, &mut paths);
+    paths
 }
