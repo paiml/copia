@@ -1,7 +1,7 @@
 //! Filesystem + remote metadata discovery for the quick check, plus the mtime
 //! preservation helpers that keep it stable across runs.
 
-use super::plan::{FileMeta, MetaMap};
+use super::plan::{is_excluded, FileMeta, MetaMap};
 use super::reconcile::{FileType, Fingerprint, FpMap};
 use super::transfer::discover_local_files;
 use std::path::{Path, PathBuf};
@@ -141,10 +141,19 @@ fn classify_local_entry(
     }
 }
 
+fn is_path_excluded(root: &Path, path: &Path, excludes: &[String]) -> bool {
+    !excludes.is_empty()
+        && path
+            .strip_prefix(root)
+            .ok()
+            .is_some_and(|rel| is_excluded(rel, excludes))
+}
+
 fn process_dir_entries<S>(
     root: &Path,
     dir: &Path,
     entries: Vec<std::io::Result<PathBuf>>,
+    excludes: &[String],
     stat_path: &mut S,
     dirs: &mut Vec<PathBuf>,
     out: &mut Discovery,
@@ -159,6 +168,9 @@ fn process_dir_entries<S>(
             out.omitted = out.omitted.saturating_add(1);
             continue;
         };
+        if is_path_excluded(root, &path, excludes) {
+            continue;
+        }
         match stat_path(&path) {
             Ok(meta) => classify_local_entry(root, path, &meta, dirs, out),
             Err(e) => {
@@ -171,6 +183,7 @@ fn process_dir_entries<S>(
 
 fn walk_local_meta_with<R, S>(
     root: &Path,
+    excludes: &[String],
     mut read_entries: R,
     mut stat_path: S,
 ) -> Result<Discovery, Box<dyn std::error::Error>>
@@ -182,6 +195,9 @@ where
     let mut dirs = vec![root.to_path_buf()];
 
     while let Some(dir) = dirs.pop() {
+        if dir != root && is_path_excluded(root, &dir, excludes) {
+            continue;
+        }
         let entries = match read_entries(&dir) {
             Ok(e) => e,
             Err(e) if dir == root => return Err(e.into()),
@@ -191,40 +207,65 @@ where
                 continue;
             }
         };
-        process_dir_entries(root, &dir, entries, &mut stat_path, &mut dirs, &mut out);
+        process_dir_entries(
+            root,
+            &dir,
+            entries,
+            excludes,
+            &mut stat_path,
+            &mut dirs,
+            &mut out,
+        );
     }
     Ok(out)
 }
 
-/// Walk a local tree and stat every entry into a [`Discovery`], counting any
-/// subdirectory walk error, stat failure, or unsupported entry kind as omitted.
-pub fn discover_local_with_meta(root: &Path) -> Result<Discovery, Box<dyn std::error::Error>> {
-    walk_local_meta_with(root, read_dir_paths, |p| std::fs::symlink_metadata(p))
+/// Walk a local tree and stat every non-excluded entry into a [`Discovery`],
+/// counting any subdirectory walk error, stat failure, or unsupported entry
+/// kind as omitted. Paths matching `excludes` are skipped before stat/descent
+/// so excluded unreadable directories or FIFOs do not trigger omissions.
+pub fn discover_local_with_meta(
+    root: &Path,
+    excludes: &[String],
+) -> Result<Discovery, Box<dyn std::error::Error>> {
+    walk_local_meta_with(root, excludes, read_dir_paths, |p| {
+        std::fs::symlink_metadata(p)
+    })
+}
+
+fn stderr_indicates_walk_error(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("input/output error")
 }
 
 /// Interpret the exit status and output of a remote `find` listing.
 ///
 /// The remote command runs `cd <root> || exit 2; find . ! -type d -printf ...`:
-/// - `Some(0)`: clean walk; parse stdout (malformed/unsupported entries still
-///   increment `omitted`).
-/// - `Some(1)`: GNU `find` encountered a walk/stat error (e.g., unreadable
-///   subdirectory) and emitted a partial listing; preserve readable entries and
-///   increment `omitted` so `--delete` is vetoed and the run exits non-zero.
-/// - Any other status (`Some(2)` from `cd` failing, `Some(255)` from SSH,
-///   signal `None`): fatal error.
+/// - `Some(0)`: clean walk; parse stdout (malformed/unsupported non-excluded
+///   entries still increment `omitted`).
+/// - `Some(1)` with non-empty stdout or a walk/permission stderr diagnostic:
+///   GNU `find` encountered a walk/stat error (e.g., unreadable subdirectory)
+///   and emitted a partial listing; preserve readable entries and increment
+///   `omitted` so `--delete` is vetoed and the run exits non-zero.
+/// - `Some(1)` with empty stdout and no walk error (e.g., non-GNU BSD/BusyBox
+///   `find` rejecting `-printf`) or any other status (`Some(2)` from `cd`,
+///   `Some(255)` from SSH, signal `None`): fatal error.
 pub fn interpret_remote_listing(
     host: &str,
     remote_root: &str,
     status_code: Option<i32>,
     stdout: &[u8],
     stderr: &[u8],
+    excludes: &[String],
 ) -> Result<Discovery, Box<dyn std::error::Error>> {
     match status_code {
-        Some(0) => Ok(parse_remote_meta_output(stdout)),
-        Some(1) => {
+        Some(0) => Ok(parse_remote_meta_output(stdout, excludes)),
+        Some(1) if !stdout.is_empty() || stderr_indicates_walk_error(stderr) => {
             let stderr_str = String::from_utf8_lossy(stderr);
             eprintln!("Warning: partial listing for {host}:{remote_root} (exit 1): {stderr_str}");
-            let mut disc = parse_remote_meta_output(stdout);
+            let mut disc = parse_remote_meta_output(stdout, excludes);
             disc.omitted = disc.omitted.saturating_add(1);
             Ok(disc)
         }
@@ -239,6 +280,7 @@ pub fn interpret_remote_listing(
 pub async fn discover_remote_with_meta(
     host: &str,
     remote_root: &str,
+    excludes: &[String],
 ) -> Result<Discovery, Box<dyn std::error::Error>> {
     let escaped = remote_root.replace('\\', "\\\\").replace('\'', "\\'");
     // %y kind, %s size, %T@ mtime (float secs), %p path — TAB-separated, NUL-terminated.
@@ -266,7 +308,14 @@ pub async fn discover_remote_with_meta(
         output.status.code(),
         &output.stdout,
         &output.stderr,
+        excludes,
     )
+}
+
+enum RemoteRecord {
+    Entry(PathBuf, FileMeta),
+    Excluded,
+    Omitted,
 }
 
 fn parse_size_mtime_path(size: &str, mtime: &str, path: &str) -> Option<(PathBuf, FileMeta)> {
@@ -280,37 +329,66 @@ fn parse_size_mtime_path(size: &str, mtime: &str, path: &str) -> Option<(PathBuf
     Some((PathBuf::from(rel), FileMeta { size, mtime }))
 }
 
-fn parse_remote_record(entry: &[u8]) -> Option<(PathBuf, FileMeta)> {
-    let s = std::str::from_utf8(entry).ok()?;
+fn parse_typed_remote_record(kind: &str, tail: &str, excludes: &[String]) -> RemoteRecord {
+    let mut rest = tail.splitn(3, '\t');
+    let (Some(size), Some(mtime), Some(path)) = (rest.next(), rest.next(), rest.next()) else {
+        return RemoteRecord::Omitted;
+    };
+    let rel = path.strip_prefix("./").unwrap_or(path);
+    if !rel.is_empty() && is_excluded(Path::new(rel), excludes) {
+        return RemoteRecord::Excluded;
+    }
+    if kind != "f" && kind != "l" {
+        return RemoteRecord::Omitted;
+    }
+    match parse_size_mtime_path(size, mtime, path) {
+        Some((p, m)) => RemoteRecord::Entry(p, m),
+        None => RemoteRecord::Omitted,
+    }
+}
+
+fn parse_legacy_remote_record(size: &str, tail: &str, excludes: &[String]) -> RemoteRecord {
+    let mut rest = tail.splitn(2, '\t');
+    let (Some(mtime), Some(path)) = (rest.next(), rest.next()) else {
+        return RemoteRecord::Omitted;
+    };
+    match parse_size_mtime_path(size, mtime, path) {
+        Some((p, _)) if is_excluded(&p, excludes) => RemoteRecord::Excluded,
+        Some((p, m)) => RemoteRecord::Entry(p, m),
+        None => RemoteRecord::Omitted,
+    }
+}
+
+fn parse_remote_record(entry: &[u8], excludes: &[String]) -> RemoteRecord {
+    let Ok(s) = std::str::from_utf8(entry) else {
+        return RemoteRecord::Omitted;
+    };
     let mut probe = s.splitn(2, '\t');
-    let first = probe.next()?;
+    let (Some(first), Some(tail)) = (probe.next(), probe.next()) else {
+        return RemoteRecord::Omitted;
+    };
     if first.len() == 1 && !first.as_bytes()[0].is_ascii_digit() {
-        // 4-field format: `kind\tsize\tmtime\t./path`
-        if first != "f" && first != "l" {
-            return None;
-        }
-        let mut rest = probe.next()?.splitn(3, '\t');
-        parse_size_mtime_path(rest.next()?, rest.next()?, rest.next()?)
+        parse_typed_remote_record(first, tail, excludes)
     } else {
-        // Legacy 3-field format: `size\tmtime\t./path`
-        let mut rest = probe.next()?.splitn(2, '\t');
-        parse_size_mtime_path(first, rest.next()?, rest.next()?)
+        parse_legacy_remote_record(first, tail, excludes)
     }
 }
 
 /// Parse NUL-terminated `[kind\t]size\tmtime\t./path` records into a [`Discovery`].
-/// Every malformed non-empty record or unsupported entry kind increments `omitted`.
-pub fn parse_remote_meta_output(stdout: &[u8]) -> Discovery {
+/// Every malformed non-empty record or non-excluded unsupported entry kind
+/// increments `omitted`.
+pub fn parse_remote_meta_output(stdout: &[u8], excludes: &[String]) -> Discovery {
     let mut out = Discovery::default();
     for entry in stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
-        match parse_remote_record(entry) {
-            Some((path, meta)) => {
+        match parse_remote_record(entry, excludes) {
+            RemoteRecord::Entry(path, meta) => {
                 out.meta.insert(path, meta);
             }
-            None => {
+            RemoteRecord::Excluded => {}
+            RemoteRecord::Omitted => {
                 out.omitted = out.omitted.saturating_add(1);
             }
         }
@@ -335,7 +413,7 @@ mod tests {
     #[test]
     fn parse_meta_reads_size_mtime_path_and_truncates_subsecond() {
         let raw = b"1024\t1700000000.500\t./a.txt\x00\t\t\x00512\t1699999999\t./sub/b.bin\0";
-        let d = parse_remote_meta_output(raw);
+        let d = parse_remote_meta_output(raw, &[]);
         assert_eq!(d.meta.len(), 2);
         assert_eq!(
             d.omitted, 1,
@@ -363,7 +441,7 @@ mod tests {
         // empty relative path (`./`), and unsupported entry kinds (FIFO `p`,
         // socket `s`) all increment omitted.
         let raw = b"notanumber\t123\t./x\0\0only-one-field\0f\t10\tbadtime\t./t\0f\t1\t1700000000\t./\0p\t0\t1700000000\t./fifo\0s\t0\t1700000000\t./sock\0\xff\xfe\0f\t42\t1700000001.9\t./ok\ttab.txt\0l\t3\t1700000002\t./lnk\0";
-        let d = parse_remote_meta_output(raw);
+        let d = parse_remote_meta_output(raw, &[]);
         assert_eq!(d.meta.len(), 2);
         assert_eq!(
             d.meta[&PathBuf::from("ok\ttab.txt")],
@@ -380,12 +458,20 @@ mod tests {
             }
         );
         assert_eq!(d.omitted, 7);
+
+        // Excluded unsupported entries (FIFO/socket) and excluded files do NOT set omitted.
+        let excludes = vec!["ignored".to_string(), "*.fifo".to_string()];
+        let excl_raw = b"p\t0\t1700000000\t./ignored/pipe\0s\t0\t1700000000\t./a.fifo\0f\t5\t1700000000\t./keep.txt\x0010\t1700000000\t./ignored/legacy.txt\0";
+        let excl = parse_remote_meta_output(excl_raw, &excludes);
+        assert_eq!(excl.omitted, 0);
+        assert_eq!(excl.meta.len(), 1);
+        assert!(excl.meta.contains_key(&PathBuf::from("keep.txt")));
     }
 
     #[test]
     fn interpret_remote_listing_handles_clean_partial_and_fatal_exit_codes() {
         let good = b"f\t12\t1700000000.0\t./a.txt\0";
-        let ok = interpret_remote_listing("h", "/r", Some(0), good, b"").unwrap();
+        let ok = interpret_remote_listing("h", "/r", Some(0), good, b"", &[]).unwrap();
         assert_eq!(ok.meta.len(), 1);
         assert_eq!(ok.omitted, 0);
 
@@ -396,27 +482,40 @@ mod tests {
             Some(1),
             good,
             b"find: './secret': Permission denied",
+            &[],
         )
         .unwrap();
         assert_eq!(partial.meta.len(), 1);
         assert_eq!(partial.omitted, 1);
 
-        // Exit 1 with empty stdout still sets omitted == 1.
+        // Exit 1 with empty stdout AND walk/permission stderr still sets omitted == 1.
         let empty_partial = interpret_remote_listing(
             "h",
             "/r",
             Some(1),
             b"",
             b"find: './secret': Permission denied",
+            &[],
         )
         .unwrap();
         assert!(empty_partial.meta.is_empty());
         assert_eq!(empty_partial.omitted, 1);
 
+        // Non-GNU find rejecting -printf (exit 1, empty stdout, usage stderr) is FATAL Err.
+        assert!(interpret_remote_listing(
+            "h",
+            "/r",
+            Some(1),
+            b"",
+            b"find: -printf: unknown primary or operator",
+            &[],
+        )
+        .is_err());
+
         // Exit 2 (cd failed / missing root), 255 (SSH error), and signal (None) are fatal.
-        assert!(interpret_remote_listing("h", "/r", Some(2), b"", b"no such dir").is_err());
-        assert!(interpret_remote_listing("h", "/r", Some(255), b"", b"ssh failed").is_err());
-        assert!(interpret_remote_listing("h", "/r", None, b"", b"killed").is_err());
+        assert!(interpret_remote_listing("h", "/r", Some(2), b"", b"no such dir", &[]).is_err());
+        assert!(interpret_remote_listing("h", "/r", Some(255), b"", b"ssh failed", &[]).is_err());
+        assert!(interpret_remote_listing("h", "/r", None, b"", b"killed", &[]).is_err());
     }
 
     #[test]
@@ -442,6 +541,7 @@ mod tests {
 
         let d = walk_local_meta_with(
             &base,
+            &[],
             |dir| {
                 if dir == unreadable_dir {
                     return Err(std::io::Error::new(
@@ -478,6 +578,35 @@ mod tests {
         assert!(d.meta.contains_key(&PathBuf::from("good.txt")));
         // 1 subdir walk error + 1 dir entry error + 1 stat failure + 1 strip_prefix error = 4 omissions.
         assert_eq!(d.omitted, 4);
+
+        // Excluding both `unreadable` and `statfail.txt` prevents both from setting omitted.
+        let excluded = walk_local_meta_with(
+            &base,
+            &["unreadable".to_string(), "statfail.txt".to_string()],
+            |dir| {
+                if dir == unreadable_dir {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "must not descend into excluded dir",
+                    ));
+                }
+                read_dir_paths(dir)
+            },
+            |p| {
+                if p == statfail_path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "must not stat excluded file",
+                    ));
+                }
+                std::fs::symlink_metadata(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(excluded.omitted, 0);
+        assert_eq!(excluded.meta.len(), 1);
+        assert!(excluded.meta.contains_key(&PathBuf::from("good.txt")));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -502,15 +631,21 @@ mod tests {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        let sock = UnixListener::bind(base.join("sock")).ok();
+        assert!(made_fifo, "mkfifo must succeed to test FIFO omission");
+        let _sock = UnixListener::bind(base.join("sock")).expect("unix socket bind must succeed");
 
-        let d = discover_local_with_meta(&base).unwrap();
+        let d = discover_local_with_meta(&base, &[]).unwrap();
         assert!(d.meta.contains_key(&PathBuf::from("regular.txt")));
         assert!(d.meta.contains_key(&PathBuf::from("link")));
         assert!(!d.meta.contains_key(&PathBuf::from("pipe")));
         assert!(!d.meta.contains_key(&PathBuf::from("sock")));
-        let expected_omitted = usize::from(made_fifo) + usize::from(sock.is_some());
-        assert_eq!(d.omitted, expected_omitted);
+        assert_eq!(d.omitted, 2);
+
+        // Excluding `pipe` and `sock` leaves 0 omissions.
+        let excl =
+            discover_local_with_meta(&base, &["pipe".to_string(), "sock".to_string()]).unwrap();
+        assert_eq!(excl.omitted, 0);
+        assert_eq!(excl.meta.len(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -520,12 +655,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("d")).unwrap();
         std::fs::write(base.join("d/f"), b"hello").unwrap();
-        let d = discover_local_with_meta(&base).unwrap();
+        let d = discover_local_with_meta(&base, &[]).unwrap();
         assert_eq!(d.omitted, 0);
         assert_eq!(d.meta[&PathBuf::from("d/f")].size, 5);
         // set + read back the mtime at 1s granularity
         set_local_mtime(&base.join("d/f"), 1_600_000_000).unwrap();
-        let d2 = discover_local_with_meta(&base).unwrap();
+        let d2 = discover_local_with_meta(&base, &[]).unwrap();
         assert_eq!(d2.omitted, 0);
         assert_eq!(d2.meta[&PathBuf::from("d/f")].mtime, 1_600_000_000);
         let _ = std::fs::remove_dir_all(&base);

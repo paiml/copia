@@ -36,13 +36,54 @@ fn write_file(root: &Path, rel: &str, data: &[u8]) {
     fs::write(p, data).expect("write");
 }
 
+/// Restores directory permissions on drop so an assertion failure never leaves
+/// an undeletable mode-000 directory behind in temp storage.
+#[cfg(unix)]
+struct ModeGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+fn stage_unpriv_fixture(base: &Path, src: &Path, dst: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(base, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(src, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(src.join("good.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(dst.join("secret"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(
+        dst.join("secret/important.txt"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    fs::set_permissions(dst.join("stale.txt"), fs::Permissions::from_mode(0o666)).unwrap();
+    let copy = base.join("copia-unpriv");
+    fs::copy(env!("CARGO_BIN_EXE_copia"), &copy).expect("copy copia binary");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+    copy
+}
+
 /// GH #50 acceptance: an unreadable subdirectory with `--delete` must delete
 /// nothing (neither inside the unreadable subtree nor elsewhere on dst),
 /// report the omission in the summary, and exit non-zero.
+///
+/// Always executes even when the test runner is `uid == 0` (`CAP_DAC_OVERRIDE`)
+/// by dropping the child process to `uid/gid 65534` (`nobody`) against the
+/// root-owned mode-000 directory.
 #[test]
 #[cfg(unix)]
 fn unreadable_subdir_vetoes_delete_and_exits_nonzero() {
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
 
     let base = tmp("unreadable-dir");
     let src = base.join("src");
@@ -55,71 +96,68 @@ fn unreadable_subdir_vetoes_delete_and_exits_nonzero() {
 
     let secret = src.join("secret");
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let restore_secret = ModeGuard {
+        path: secret.clone(),
+        mode: 0o755,
+    };
 
-    // Running as root (CAP_DAC_OVERRIDE) can still read mode-000 dirs; skip
-    // only this chmod-based test in that environment (the FIFO E2E test below
-    // always runs even as root).
-    if fs::read_dir(&secret).is_ok() {
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).ok();
-        fs::remove_dir_all(&base).ok();
-        return;
-    }
+    let drop_to_nobody = fs::read_dir(&secret).is_ok();
+    let bin_path = if drop_to_nobody {
+        stage_unpriv_fixture(&base, &src, &dst)
+    } else {
+        PathBuf::from(env!("CARGO_BIN_EXE_copia"))
+    };
 
-    let out = copia()
-        .args(["sync", "-r", "--delete"])
-        .arg(&src)
-        .arg(&dst)
-        .output()
-        .expect("run copia sync");
+    let run_sync = |args: &[&str]| {
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(args).arg(&src).arg(&dst);
+        if drop_to_nobody {
+            cmd.uid(65534).gid(65534);
+        }
+        cmd.output().expect("run copia sync")
+    };
 
+    let out = run_sync(&["sync", "-r", "--delete"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     assert!(
         !out.status.success(),
         "sync with unreadable subdir must exit non-zero\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert_eq!(
-        fs::read(dst.join("good.txt")).unwrap(),
-        b"fresh",
-        "readable files must still be transferred"
-    );
-    assert!(
-        dst.join("secret/important.txt").exists(),
-        "omitted subtree destination copy was DELETED!"
-    );
-    assert!(
-        dst.join("stale.txt").exists(),
-        "any omission must veto ALL deletions (including unrelated stale files)"
-    );
-    assert!(
-        stdout.contains("1 omitted"),
-        "run summary must surface omitted count, got stdout:\n{stdout}"
-    );
+    assert_eq!(fs::read(dst.join("good.txt")).unwrap(), b"fresh");
+    assert!(dst.join("secret/important.txt").exists());
+    assert!(dst.join("stale.txt").exists());
+    assert!(stdout.contains("1 omitted"), "stdout:\n{stdout}");
     assert!(
         stderr.contains("skipping file deletion"),
-        "stderr must report delete veto, got stderr:\n{stderr}"
+        "stderr:\n{stderr}"
     );
 
-    // Positive control: once the subdir is readable again, --delete removes
-    // stale.txt, keeps secret/important.txt, and exits 0.
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
-    let clean = copia()
-        .args(["sync", "-r", "--delete"])
-        .arg(&src)
-        .arg(&dst)
-        .output()
-        .expect("run clean copia sync");
+    // Excluding the unreadable subdir honors `--exclude` (matching rsync):
+    // 0 omissions, stale.txt is deleted, secret/important.txt stays untouched, exit 0.
+    let excl = run_sync(&["sync", "-r", "--delete", "--exclude", "secret"]);
+    assert!(
+        excl.status.success(),
+        "excluding unreadable subdir must exit 0:\n{}",
+        String::from_utf8_lossy(&excl.stderr)
+    );
+    assert!(dst.join("secret/important.txt").exists());
+    assert!(!dst.join("stale.txt").exists());
+
+    // Positive control: restore stale.txt + make secret readable -> clean --delete removes stale.txt.
+    write_file(&dst, "stale.txt", b"stale-again");
+    if drop_to_nobody {
+        fs::set_permissions(dst.join("stale.txt"), fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    drop(restore_secret);
+    let clean = run_sync(&["sync", "-r", "--delete"]);
     assert!(
         clean.status.success(),
         "clean sync must exit 0: {}",
         String::from_utf8_lossy(&clean.stderr)
     );
     assert!(dst.join("secret/important.txt").exists());
-    assert!(
-        !dst.join("stale.txt").exists(),
-        "clean --delete must remove stale.txt once omissions are gone"
-    );
+    assert!(!dst.join("stale.txt").exists());
 
     fs::remove_dir_all(&base).ok();
 }

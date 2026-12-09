@@ -245,19 +245,20 @@ async fn discover_both(
     host: &str,
     remote_root: &str,
     local_root: &Path,
+    excludes: &[String],
 ) -> Result<(Discovery, MetaMap), Box<dyn std::error::Error>> {
     match dir {
         Dir::Push => {
-            let local = discover_local_with_meta(local_root)?;
-            let remote = discover_remote_with_meta(host, remote_root)
+            let local = discover_local_with_meta(local_root, excludes)?;
+            let remote = discover_remote_with_meta(host, remote_root, excludes)
                 .await
                 .map(|d| d.meta)
                 .unwrap_or_default();
             Ok((local, remote))
         }
         Dir::Pull => {
-            let remote = discover_remote_with_meta(host, remote_root).await?;
-            let local = discover_local_with_meta(local_root)
+            let remote = discover_remote_with_meta(host, remote_root, excludes).await?;
+            let local = discover_local_with_meta(local_root, excludes)
                 .map(|d| d.meta)
                 .unwrap_or_default();
             Ok((remote, local))
@@ -339,7 +340,8 @@ async fn run_remote(
     let (src_desc, dst_desc) = endpoint_descriptions(dir, host, remote_root, local_root);
     eprintln!("Scanning {src_desc} and {dst_desc}...");
 
-    let (src_scan, dst_meta) = discover_both(dir, host, remote_root, local_root).await?;
+    let (src_scan, dst_meta) =
+        discover_both(dir, host, remote_root, local_root, &opts.excludes).await?;
     let src_meta = src_scan.meta;
     let omitted = src_scan.omitted;
     // Empty source short-circuits only when no source entries were omitted
@@ -457,14 +459,14 @@ async fn run_local(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     eprintln!("Scanning {} and {}...", src.display(), dst.display());
-    let src_disc = discover_local_with_meta(src)?;
+    let src_disc = discover_local_with_meta(src, &opts.excludes)?;
     let src_meta = src_disc.meta;
     let omitted = src_disc.omitted;
     if src_meta.is_empty() && omitted == 0 && !opts.delete {
         eprintln!("No files found.");
         return Ok(());
     }
-    let dst_meta = discover_local_with_meta(dst)
+    let dst_meta = discover_local_with_meta(dst, &opts.excludes)
         .map(|d| d.meta)
         .unwrap_or_default();
     let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
@@ -735,10 +737,76 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
         // no temp file left behind
         assert!(!tmp_path(&dst).exists());
-        let d = discover_local_with_meta(&base).unwrap();
+        let d = discover_local_with_meta(&base, &[]).unwrap();
         assert_eq!(d.omitted, 0);
         assert_eq!(d.meta[&PathBuf::from("d")].mtime, 1_600_000_000);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn maybe_apply_remote_deletes_vetoes_push_and_pull_without_ssh() {
+        let base = std::env::temp_dir().join(format!(
+            "copia-remote-veto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("keep.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+
+        let plan = SyncPlan {
+            transfer: vec![],
+            skipped: 0,
+            delete: vec![PathBuf::from("keep.txt")],
+            delete_vetoed: false,
+        };
+        let vetoed_plan = SyncPlan {
+            delete_vetoed: true,
+            ..SyncPlan::default()
+        };
+
+        // Push direction (remote destination): vetoed on omitted > 0 and on failed > 0 without spawning SSH.
+        assert_eq!(
+            maybe_apply_remote_deletes(Dir::Push, "no-such-host.invalid", "/r", &base, &plan, 1, 0)
+                .await,
+            0
+        );
+        assert_eq!(
+            maybe_apply_remote_deletes(Dir::Push, "no-such-host.invalid", "/r", &base, &plan, 0, 1)
+                .await,
+            0
+        );
+        assert_eq!(
+            maybe_apply_remote_deletes(
+                Dir::Push,
+                "no-such-host.invalid",
+                "/r",
+                &base,
+                &vetoed_plan,
+                1,
+                0
+            )
+            .await,
+            0
+        );
+
+        // Pull direction (local destination): vetoed on omitted > 0 and on failed > 0; local file preserved.
+        assert_eq!(
+            maybe_apply_remote_deletes(Dir::Pull, "no-such-host.invalid", "/r", &base, &plan, 1, 0)
+                .await,
+            0
+        );
+        assert_eq!(
+            maybe_apply_remote_deletes(Dir::Pull, "no-such-host.invalid", "/r", &base, &plan, 0, 1)
+                .await,
+            0
+        );
+        assert!(victim.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
