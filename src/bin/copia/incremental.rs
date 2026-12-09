@@ -9,7 +9,9 @@
 //! `MetaMap` diff and reuse atomic delivery for concurrency-safe writes.
 
 use super::dir_sync::{create_local_dirs, transfer_file_from_remote, TransferProgress};
-use super::meta::{discover_local_with_meta, discover_remote_with_meta, set_local_mtime};
+use super::meta::{
+    discover_local_with_meta, discover_remote_with_meta, set_local_mtime, Discovery,
+};
 use super::plan::{build_plan, MetaMap, SyncPlan};
 use super::transfer::{
     collect_dirs, create_remote_dirs, format_bytes, join_handles, transfer_file_to_remote,
@@ -62,14 +64,104 @@ fn tmp_path(dst: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Execution-time delete guard (defense in depth alongside `build_plan`):
+/// deletes run ONLY when there are planned deletes AND zero omissions AND zero transfer failures.
+const fn should_execute_deletes(delete_count: usize, omitted: usize, failed: u64) -> bool {
+    delete_count > 0 && omitted == 0 && failed == 0
+}
+
+fn omission_error(omitted: usize, delete_vetoed: bool) -> Box<dyn std::error::Error> {
+    if delete_vetoed {
+        format!("{omitted} source entry/entries omitted (deletions vetoed)").into()
+    } else {
+        format!("{omitted} source entry/entries omitted").into()
+    }
+}
+
+/// Shared early-exit check for dry-run and clean up-to-date runs.
+/// Never short-circuits `Ok(())` while `omitted > 0`.
+fn check_early_exit(
+    src_len: usize,
+    plan: &SyncPlan,
+    omitted: usize,
+    dry_run: bool,
+) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    if dry_run {
+        return Some(if omitted > 0 {
+            Err(omission_error(omitted, plan.delete_vetoed))
+        } else {
+            Ok(())
+        });
+    }
+    if plan.transfer.is_empty() && plan.delete.is_empty() && omitted == 0 {
+        println!("Already up to date ({src_len} files).");
+        return Some(Ok(()));
+    }
+    None
+}
+
+fn log_delete_veto(plan: &SyncPlan, omitted: usize, failed: u64) {
+    if plan.delete_vetoed || !plan.delete.is_empty() {
+        eprintln!(
+            "IO error encountered ({omitted} omitted, {failed} failed) — skipping file deletion"
+        );
+    }
+}
+
+fn apply_local_deletes(dst: &Path, plan: &SyncPlan, omitted: usize, failed: u64) -> usize {
+    if should_execute_deletes(plan.delete.len(), omitted, failed) {
+        for rel in &plan.delete {
+            let _ = std::fs::remove_file(dst.join(rel));
+        }
+        eprintln!("Deleted {} stale file(s)", plan.delete.len());
+        return plan.delete.len();
+    }
+    log_delete_veto(plan, omitted, failed);
+    0
+}
+
+async fn maybe_apply_remote_deletes(
+    dir: Dir,
+    host: &str,
+    remote_root: &str,
+    local_root: &Path,
+    plan: &SyncPlan,
+    omitted: usize,
+    failed: u64,
+) -> usize {
+    if should_execute_deletes(plan.delete.len(), omitted, failed) {
+        apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
+        return plan.delete.len();
+    }
+    log_delete_veto(plan, omitted, failed);
+    0
+}
+
 /// Emit the quick-check summary; in dry-run also list every planned action.
-fn print_plan(plan: &SyncPlan, dry_run: bool) {
-    eprintln!(
-        "Plan: {} to transfer, {} unchanged (skipped), {} to delete",
-        plan.transfer.len(),
-        plan.skipped,
-        plan.delete.len()
-    );
+fn print_plan(plan: &SyncPlan, omitted: usize, dry_run: bool) {
+    if plan.delete_vetoed {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), 0 to delete (vetoed: {} omitted)",
+            plan.transfer.len(),
+            plan.skipped,
+            omitted
+        );
+    } else if omitted > 0 {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), {} to delete ({} omitted)",
+            plan.transfer.len(),
+            plan.skipped,
+            plan.delete.len(),
+            omitted
+        );
+    } else {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), {} to delete",
+            plan.transfer.len(),
+            plan.skipped,
+            plan.delete.len()
+        );
+    }
     if dry_run {
         for p in &plan.transfer {
             println!("send   {}", p.display());
@@ -81,11 +173,14 @@ fn print_plan(plan: &SyncPlan, dry_run: bool) {
     }
 }
 
-/// Final report; errors if any file failed to transfer (non-zero exit).
+/// Final report; errors if any file failed to transfer or any source entry was omitted.
+#[allow(clippy::too_many_arguments)]
 fn report(
     start: Instant,
     progress: &TransferProgress,
     plan: &SyncPlan,
+    deleted: usize,
+    omitted: usize,
     src_desc: &str,
     dst_desc: &str,
     verbose: bool,
@@ -93,11 +188,12 @@ fn report(
     let elapsed = start.elapsed();
     let tx = progress.bytes();
     println!(
-        "\nComplete: {} sent, {} skipped, {} deleted, {} failed",
+        "\nComplete: {} sent, {} skipped, {} deleted, {} failed, {} omitted",
         progress.done(),
         plan.skipped,
-        plan.delete.len(),
-        progress.failed()
+        deleted,
+        progress.failed(),
+        omitted
     );
     println!(
         "Transferred {} in {:.1}s ({}/s)",
@@ -108,10 +204,14 @@ fn report(
     if verbose {
         eprintln!("{src_desc} -> {dst_desc}");
     }
-    if progress.failed() > 0 {
-        return Err(format!("{} file(s) failed to transfer", progress.failed()).into());
+    match (progress.failed(), omitted) {
+        (0, 0) => Ok(()),
+        (f, 0) => Err(format!("{f} file(s) failed to transfer").into()),
+        (0, o) => Err(omission_error(o, plan.delete_vetoed)),
+        (f, o) => {
+            Err(format!("{f} file(s) failed to transfer, {o} source entry/entries omitted").into())
+        }
     }
-    Ok(())
 }
 
 /// The `(source, destination)` labels for this direction, as an operator sees
@@ -145,18 +245,21 @@ async fn discover_both(
     host: &str,
     remote_root: &str,
     local_root: &Path,
-) -> Result<(MetaMap, MetaMap), Box<dyn std::error::Error>> {
+) -> Result<(Discovery, MetaMap), Box<dyn std::error::Error>> {
     match dir {
         Dir::Push => {
             let local = discover_local_with_meta(local_root)?;
             let remote = discover_remote_with_meta(host, remote_root)
                 .await
+                .map(|d| d.meta)
                 .unwrap_or_default();
             Ok((local, remote))
         }
         Dir::Pull => {
             let remote = discover_remote_with_meta(host, remote_root).await?;
-            let local = discover_local_with_meta(local_root).unwrap_or_default();
+            let local = discover_local_with_meta(local_root)
+                .map(|d| d.meta)
+                .unwrap_or_default();
             Ok((remote, local))
         }
     }
@@ -236,21 +339,19 @@ async fn run_remote(
     let (src_desc, dst_desc) = endpoint_descriptions(dir, host, remote_root, local_root);
     eprintln!("Scanning {src_desc} and {dst_desc}...");
 
-    let (src_meta, dst_meta) = discover_both(dir, host, remote_root, local_root).await?;
-    // Empty source short-circuits (unless mirroring, where empty source is a
-    // legitimate "delete everything on the destination").
-    if src_meta.is_empty() && !opts.delete {
+    let (src_scan, dst_meta) = discover_both(dir, host, remote_root, local_root).await?;
+    let src_meta = src_scan.meta;
+    let omitted = src_scan.omitted;
+    // Empty source short-circuits only when no source entries were omitted
+    // (and unless mirroring, where an empty clean source deletes stale dest files).
+    if src_meta.is_empty() && omitted == 0 && !opts.delete {
         eprintln!("No files found.");
         return Ok(());
     }
-    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete);
-    print_plan(&plan, opts.dry_run);
-    if opts.dry_run {
-        return Ok(());
-    }
-    if plan.transfer.is_empty() && plan.delete.is_empty() {
-        println!("Already up to date ({} files).", src_meta.len());
-        return Ok(());
+    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    print_plan(&plan, omitted, opts.dry_run);
+    if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
+        return res;
     }
 
     let dirs = collect_dirs(&plan.transfer);
@@ -267,10 +368,26 @@ async fn run_remote(
     );
     join_handles(handles).await;
 
-    if !plan.delete.is_empty() {
-        apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
-    }
-    report(start, &progress, &plan, &src_desc, &dst_desc, opts.verbose)
+    let deleted = maybe_apply_remote_deletes(
+        dir,
+        host,
+        remote_root,
+        local_root,
+        &plan,
+        omitted,
+        progress.failed(),
+    )
+    .await;
+    report(
+        start,
+        &progress,
+        &plan,
+        deleted,
+        omitted,
+        &src_desc,
+        &dst_desc,
+        opts.verbose,
+    )
 }
 
 /// Atomic pull: stream to a `.copia-tmp` sibling, rename into place, set mtime.
@@ -340,20 +457,20 @@ async fn run_local(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     eprintln!("Scanning {} and {}...", src.display(), dst.display());
-    let src_meta = discover_local_with_meta(src)?;
-    if src_meta.is_empty() && !opts.delete {
+    let src_disc = discover_local_with_meta(src)?;
+    let src_meta = src_disc.meta;
+    let omitted = src_disc.omitted;
+    if src_meta.is_empty() && omitted == 0 && !opts.delete {
         eprintln!("No files found.");
         return Ok(());
     }
-    let dst_meta = discover_local_with_meta(dst).unwrap_or_default();
-    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete);
-    print_plan(&plan, opts.dry_run);
-    if opts.dry_run {
-        return Ok(());
-    }
-    if plan.transfer.is_empty() && plan.delete.is_empty() {
-        println!("Already up to date ({} files).", src_meta.len());
-        return Ok(());
+    let dst_meta = discover_local_with_meta(dst)
+        .map(|d| d.meta)
+        .unwrap_or_default();
+    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    print_plan(&plan, omitted, opts.dry_run);
+    if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
+        return res;
     }
 
     // Create EVERY directory in the source, not only the ones that happen to
@@ -386,16 +503,13 @@ async fn run_local(
     }
     join_handles(handles).await;
 
-    if !plan.delete.is_empty() {
-        for rel in &plan.delete {
-            let _ = std::fs::remove_file(dst.join(rel));
-        }
-        eprintln!("Deleted {} stale file(s)", plan.delete.len());
-    }
+    let deleted = apply_local_deletes(dst, &plan, omitted, progress.failed());
     report(
         start,
         &progress,
         &plan,
+        deleted,
+        omitted,
         &src.display().to_string(),
         &dst.display().to_string(),
         opts.verbose,
@@ -621,8 +735,103 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
         // no temp file left behind
         assert!(!tmp_path(&dst).exists());
-        let m = discover_local_with_meta(&base).unwrap();
-        assert_eq!(m[&PathBuf::from("d")].mtime, 1_600_000_000);
+        let d = discover_local_with_meta(&base).unwrap();
+        assert_eq!(d.omitted, 0);
+        assert_eq!(d.meta[&PathBuf::from("d")].mtime, 1_600_000_000);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn should_execute_deletes_vetoes_on_omission_or_transfer_failure() {
+        assert!(should_execute_deletes(1, 0, 0));
+        assert!(!should_execute_deletes(0, 0, 0));
+        assert!(!should_execute_deletes(1, 1, 0));
+        assert!(!should_execute_deletes(1, 0, 1));
+        assert!(!should_execute_deletes(2, 1, 1));
+    }
+
+    #[test]
+    fn report_and_local_delete_guard_surface_failures_and_omissions() {
+        let base = std::env::temp_dir().join(format!(
+            "copia-report-veto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+
+        let plan_with_del = SyncPlan {
+            transfer: vec![],
+            skipped: 0,
+            delete: vec![PathBuf::from("victim.txt")],
+            delete_vetoed: false,
+        };
+        // Execution-time TOCTOU transfer failure must veto delete and keep victim on disk.
+        assert_eq!(apply_local_deletes(&base, &plan_with_del, 0, 1), 0);
+        assert!(victim.exists());
+
+        let clean = TransferProgress::new(1);
+        clean.record_ok(4);
+        assert!(report(Instant::now(), &clean, &plan_with_del, 0, 0, "s", "d", true).is_ok());
+
+        let failed = TransferProgress::new(1);
+        failed.record_err("bad", "io");
+        let err_fail = report(
+            Instant::now(),
+            &failed,
+            &plan_with_del,
+            0,
+            0,
+            "s",
+            "d",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_fail.contains("1 file(s) failed"));
+
+        let err_both = report(
+            Instant::now(),
+            &failed,
+            &plan_with_del,
+            0,
+            2,
+            "s",
+            "d",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_both.contains("1 file(s) failed") && err_both.contains("2 source entry"));
+
+        let err_omit = report(
+            Instant::now(),
+            &clean,
+            &plan_with_del,
+            0,
+            1,
+            "s",
+            "d",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err_omit, "1 source entry/entries omitted");
+
+        let vetoed_plan = SyncPlan {
+            delete_vetoed: true,
+            ..SyncPlan::default()
+        };
+        let err_veto = report(Instant::now(), &clean, &vetoed_plan, 0, 1, "s", "d", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_veto.contains("deletions vetoed"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

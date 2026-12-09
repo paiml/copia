@@ -26,19 +26,38 @@ pub struct SyncPlan {
     /// Count of files skipped because size AND mtime matched the destination.
     pub skipped: usize,
     /// Destination files to remove (present on dest, absent from filtered
-    /// source) — populated only when delete is requested. Sorted.
+    /// source) — populated only when delete is requested AND no source entries
+    /// were omitted. Sorted.
     pub delete: Vec<PathBuf>,
+    /// True when `--delete` was requested but vetoed because source discovery
+    /// omitted at least one entry (rsync's `IOERR_GENERAL` delete veto).
+    pub delete_vetoed: bool,
+}
+
+fn compute_delete_set(src: &MetaMap, dst: &MetaMap, excludes: &[String]) -> Vec<PathBuf> {
+    let mut dels: Vec<PathBuf> = dst
+        .keys()
+        .filter(|path| !src.contains_key(*path) && !is_excluded(path, excludes))
+        .cloned()
+        .collect();
+    dels.sort();
+    dels
 }
 
 /// Quick check: a source file needs transfer when the destination lacks it, or
 /// its size or mtime differ. Excluded source paths are dropped entirely — never
 /// transferred, and (critically) never counted toward the delete set, so an
 /// `--exclude`d path on the destination is left untouched rather than deleted.
+///
+/// Mirrors rsync's `io_error` delete veto: when `source_omitted > 0`, `--delete`
+/// becomes a no-op (`delete` stays empty and `delete_vetoed` is set) so an
+/// incomplete source walk can never delete destination files.
 pub fn build_plan(
     src: &MetaMap,
     dst: &MetaMap,
     excludes: &[String],
     with_delete: bool,
+    source_omitted: usize,
 ) -> SyncPlan {
     let mut plan = SyncPlan::default();
     for (path, smeta) in src {
@@ -51,15 +70,12 @@ pub fn build_plan(
             plan.skipped += 1;
         }
     }
-    if with_delete {
-        for path in dst.keys() {
-            if !src.contains_key(path) && !is_excluded(path, excludes) {
-                plan.delete.push(path.clone());
-            }
-        }
+    if with_delete && source_omitted > 0 {
+        plan.delete_vetoed = true;
+    } else if with_delete {
+        plan.delete = compute_delete_set(src, dst, excludes);
     }
     plan.transfer.sort();
-    plan.delete.sort();
     plan
 }
 
@@ -253,7 +269,7 @@ mod tests {
             ("changed_size", 10, 100),
             ("changed_mtime", 10, 100),
         ]);
-        let plan = build_plan(&src, &dst, &[], false);
+        let plan = build_plan(&src, &dst, &[], false, 0);
         assert_eq!(plan.skipped, 1); // "same"
         assert_eq!(
             plan.transfer,
@@ -271,9 +287,9 @@ mod tests {
         let src = map(&[("keep", 1, 1)]);
         let dst = map(&[("keep", 1, 1), ("stale", 1, 1), ("target", 1, 1)]);
         // without delete: nothing removed
-        assert!(build_plan(&src, &dst, &[], false).delete.is_empty());
+        assert!(build_plan(&src, &dst, &[], false, 0).delete.is_empty());
         // with delete: "stale" removed, but "target" is excluded => NOT deleted
-        let plan = build_plan(&src, &dst, &["target".to_string()], true);
+        let plan = build_plan(&src, &dst, &["target".to_string()], true, 0);
         assert_eq!(plan.delete, vec![PathBuf::from("stale")]);
         assert_eq!(plan.skipped, 1); // "keep"
     }
@@ -281,7 +297,43 @@ mod tests {
     #[test]
     fn excluded_source_file_is_never_transferred() {
         let src = map(&[("keep.rs", 1, 1), ("junk.tmp", 1, 1)]);
-        let plan = build_plan(&src, &MetaMap::new(), &["*.tmp".to_string()], false);
+        let plan = build_plan(&src, &MetaMap::new(), &["*.tmp".to_string()], false, 0);
         assert_eq!(plan.transfer, vec![PathBuf::from("keep.rs")]);
+    }
+
+    #[test]
+    fn omission_vetoes_all_deletes_and_clearing_flag_restores_them() {
+        // Source is missing both `secret/important.txt` (from an omitted dir)
+        // and `stale.txt` (genuinely absent from source).
+        let src = map(&[("keep.txt", 1, 1), ("new.txt", 2, 1)]);
+        let dst = map(&[
+            ("keep.txt", 1, 1),
+            ("secret/important.txt", 9, 1),
+            ("stale.txt", 5, 1),
+        ]);
+
+        // With omission flag set: EVERY delete is vetoed, while transfers still proceed.
+        let vetoed = build_plan(&src, &dst, &[], true, 1);
+        assert!(vetoed.delete.is_empty());
+        assert!(vetoed.delete_vetoed);
+        assert_eq!(vetoed.transfer, vec![PathBuf::from("new.txt")]);
+        assert_eq!(vetoed.skipped, 1);
+
+        // Fault-injection proof: clearing the flag (omitted = 0) on the exact
+        // same partial map schedules both destination files for deletion.
+        let unguarded = build_plan(&src, &dst, &[], true, 0);
+        assert!(!unguarded.delete_vetoed);
+        assert_eq!(
+            unguarded.delete,
+            vec![
+                PathBuf::from("secret/important.txt"),
+                PathBuf::from("stale.txt"),
+            ]
+        );
+
+        // Without --delete, omission does not mark delete_vetoed.
+        let no_delete = build_plan(&src, &dst, &[], false, 1);
+        assert!(no_delete.delete.is_empty());
+        assert!(!no_delete.delete_vetoed);
     }
 }

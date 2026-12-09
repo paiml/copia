@@ -484,6 +484,49 @@ fn e2e_incremental_pull_delete() {
 }
 
 #[test]
+#[cfg(unix)]
+fn e2e_pull_fifo_omission_vetoes_delete() {
+    if !ssh_localhost_ok() {
+        eprintln!("skip: no localhost ssh");
+        return;
+    }
+    let base = tmp("pull-omit");
+    let rsrc = base.join("rsrc");
+    seed_tree(&rsrc);
+    let local = base.join("ldst");
+    let rsrc_arg = format!("localhost:{}/", rsrc.display());
+    let local_arg = format!("{}/", local.display());
+    assert!(copia()
+        .args(["sync", "-r", &rsrc_arg, &local_arg])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    // Remove a.txt from remote source AND plant an uncarriable FIFO there:
+    // remote find emits `%y == p` -> omitted == 1 -> pull --delete MUST keep local a.txt and exit non-zero.
+    std::fs::remove_file(rsrc.join("a.txt")).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(rsrc.join("pipe"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(made, "mkfifo must succeed");
+    let out = copia()
+        .args(["sync", "-r", "--delete", &rsrc_arg, &local_arg])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "pull with remote FIFO omission must exit non-zero"
+    );
+    assert!(
+        local.join("a.txt").exists(),
+        "remote FIFO omission must veto pull --delete"
+    );
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn e2e_recursive_remote_to_remote_rejected() {
     // Reaches the reject branch before any SSH — safe offline.
     let out = copia()
