@@ -937,3 +937,134 @@ fn push_delete_never_removes_omitted_remote_entry() {
 
     fs::remove_dir_all(&base).ok();
 }
+
+// ---------------------------------------------------------------------------
+// GH #113: a failed remote delete must not be reported as a success.
+// ---------------------------------------------------------------------------
+
+/// Install a fake `ssh` in `base/fake-bin` that behaves like `fake_ssh_dir`,
+/// except that it first runs `hook` (bash) with the remote command in `$cmd`,
+/// and, when `COPIA_TEST_VANISH` is set, deletes itself after the transfer.
+fn fake_ssh_with_hook(base: &Path, hook: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = base.join("fake-bin");
+    fs::create_dir_all(&dir).expect("mkdir fake-bin");
+    let ssh = dir.join("ssh");
+    let after =
+        "if [[ \"$cmd\" == *good.txt* && -n \"$COPIA_TEST_VANISH\" ]]; then rm -f -- \"$0\"; fi";
+    let script = format!(
+        "#!/bin/bash\ncmd=\"${{@: -1}}\"\nPATH=\"$COPIA_TEST_REAL_PATH\"\n{hook}\nbash -c \"$cmd\"\nstatus=$?\n{after}\nexit $status\n"
+    );
+    fs::write(&ssh, script.as_bytes()).expect("write fake ssh");
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
+    dir
+}
+
+/// Run copia with `PATH` set to exactly `fake_bin` (so a vanished fake `ssh`
+/// means no `ssh` can be spawned at all); the fake restores the real `PATH`.
+fn run_copia_only_fake(args: &[String], fake_bin: &Path, vanish: bool) -> Output {
+    let mut cmd = Command::new(copia_bin());
+    cmd.args(args)
+        .env(
+            "COPIA_TEST_REAL_PATH",
+            std::env::var("PATH").unwrap_or_default(),
+        )
+        .env("PATH", fake_bin);
+    if vanish {
+        cmd.env("COPIA_TEST_VANISH", "1");
+    }
+    let mut attempts = 0;
+    loop {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if e.raw_os_error() == Some(26) && attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("run copia: {e:?}"),
+        }
+    }
+}
+
+fn push_delete_args(src: &Path, remote: &Path) -> Vec<String> {
+    vec![
+        "sync".into(),
+        "-r".into(),
+        "--delete".into(),
+        src.display().to_string(),
+        format!("fakehost:{}", remote.display()),
+    ]
+}
+
+/// The remote `xargs rm` exits non-zero: the stale file survives, so copia must
+/// not print "Deleted", must not count it as deleted, and must exit non-zero.
+#[test]
+fn push_delete_nonzero_ssh_exit_is_a_failure() {
+    let base = tmp("push-delete-nonzero");
+    let src = base.join("src");
+    let remote = base.join("remote");
+    write_file(&src, "good.txt", b"fresh");
+    write_file(&remote, "stale.txt", b"stale");
+    let fake = fake_ssh_with_hook(
+        &base,
+        "if [[ \"$cmd\" == *'rm -f --'* ]]; then cat >/dev/null; echo 'denied' >&2; exit 3; fi",
+    );
+
+    let out = run_copia_only_fake(&push_delete_args(&src, &remote), &fake, false);
+    let stdout = stdout_of(&out);
+    let stderr = stderr_of(&out);
+    assert!(
+        !out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(remote.join("stale.txt").exists(), "the stale file survives");
+    assert!(
+        !stderr.contains("Deleted 1 stale file(s)"),
+        "no success line after a failed delete; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Delete failed on the destination") && stderr.contains("denied"),
+        "stderr:\n{stderr}"
+    );
+    // rm -f may have removed some files before failing, so the count is unknown.
+    assert!(
+        stdout.contains("Complete: 1 sent, 0 skipped, delete count unknown, 0 failed, 0 omitted"),
+        "stdout:\n{stdout}"
+    );
+    assert!(!stdout.contains("0 deleted"), "stdout:\n{stdout}");
+
+    fs::remove_dir_all(&base).ok();
+}
+
+/// `ssh` cannot be spawned for the delete step (it vanishes after the transfer):
+/// copia must report the spawn failure and exit non-zero.
+#[test]
+fn push_delete_ssh_spawn_failure_is_a_failure() {
+    let base = tmp("push-delete-spawn");
+    let src = base.join("src");
+    let remote = base.join("remote");
+    write_file(&src, "good.txt", b"fresh");
+    write_file(&remote, "stale.txt", b"stale");
+    let fake = fake_ssh_with_hook(&base, "");
+
+    let out = run_copia_only_fake(&push_delete_args(&src, &remote), &fake, true);
+    let stdout = stdout_of(&out);
+    let stderr = stderr_of(&out);
+    assert!(
+        !out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(remote.join("stale.txt").exists(), "the stale file survives");
+    assert!(
+        stderr.contains("could not spawn ssh for remote delete"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Deleted 1 stale file(s)"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("delete count unknown"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("0 deleted"), "stdout:\n{stdout}");
+
+    fs::remove_dir_all(&base).ok();
+}
