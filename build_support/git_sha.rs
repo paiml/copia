@@ -63,6 +63,17 @@ pub fn read_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
     parse_cargo_vcs_info(&content)
 }
 
+/// Output of [`resolve_git_sha`]: the resolved commit SHA (or `"unknown"`)
+/// together with any non-fatal build warnings (e.g. malformed explicit override
+/// environment variables).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSha {
+    /// Resolved lowercase hex commit SHA, or `"unknown"` when permitted.
+    pub sha: String,
+    /// Non-fatal diagnostics for `build.rs` to surface via `cargo:warning=`.
+    pub warnings: Vec<String>,
+}
+
 /// Resolve the build commit SHA in priority order:
 /// 1. `COPIA_GIT_COMMIT` / `COPIA_GIT_SHA` (explicit copia-namespaced overrides)
 /// 2. `get_git()` (`git rev-parse HEAD` verified to have `manifest_dir` as toplevel)
@@ -73,47 +84,89 @@ pub fn read_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
 /// or `GITHUB_SHA` from another repository) are intentionally ignored so builds
 /// of `copia` inside another project's CI never embed a foreign commit SHA.
 ///
-/// When none yields a valid hex SHA, returns `Err` if `COPIA_REQUIRE_COMMIT=1`,
-/// otherwise falls back to `Ok("unknown")`.
+/// Non-empty malformed `COPIA_GIT_COMMIT` / `COPIA_GIT_SHA` values record a
+/// warning in [`ResolvedSha::warnings`] before falling through.
+///
+/// When none yields a valid hex SHA, returns `Err` if `COPIA_REQUIRE_COMMIT=1`
+/// or if building a `paiml/copia` GitHub Actions release tag (`GITHUB_REF_TYPE=tag`
+/// or `GITHUB_REF=refs/tags/*`); otherwise falls back to `Ok("unknown")`.
 ///
 /// # Errors
 ///
-/// Returns an error message when `COPIA_REQUIRE_COMMIT=1` and no valid commit
-/// SHA could be resolved.
+/// Returns an error message when a commit SHA is required (explicitly via
+/// `COPIA_REQUIRE_COMMIT=1` or on a `paiml/copia` tag release build) and no
+/// valid commit SHA could be resolved.
+fn resolve_explicit_override<FEnv>(get_env: &mut FEnv, warnings: &mut Vec<String>) -> Option<String>
+where
+    FEnv: FnMut(&str) -> Option<String>,
+{
+    for var in ["COPIA_GIT_COMMIT", "COPIA_GIT_SHA"] {
+        let Some(raw) = get_env(var) else {
+            continue;
+        };
+        if let Some(sha) = normalize_sha(&raw) {
+            return Some(sha);
+        }
+        if !raw.trim().is_empty() {
+            warnings.push(format!(
+                "copia: ignoring malformed {var} override (expected 7..=64 ASCII hex chars)"
+            ));
+        }
+    }
+    None
+}
+
+fn is_copia_tag_release<FEnv>(get_env: &mut FEnv, is_copia_ci: bool) -> bool
+where
+    FEnv: FnMut(&str) -> Option<String>,
+{
+    if !is_copia_ci {
+        return false;
+    }
+    let ref_type_tag =
+        get_env("GITHUB_REF_TYPE").is_some_and(|t| t.trim().eq_ignore_ascii_case("tag"));
+    let ref_tags = get_env("GITHUB_REF").is_some_and(|r| r.trim().starts_with("refs/tags/"));
+    ref_type_tag || ref_tags
+}
+
 pub fn resolve_git_sha<FEnv, FGit, FVcs>(
     mut get_env: FEnv,
     get_git: FGit,
     get_vcs_info: FVcs,
-) -> Result<String, &'static str>
+) -> Result<ResolvedSha, &'static str>
 where
     FEnv: FnMut(&str) -> Option<String>,
     FGit: FnOnce() -> Option<String>,
     FVcs: FnOnce() -> Option<String>,
 {
-    for var in ["COPIA_GIT_COMMIT", "COPIA_GIT_SHA"] {
-        if let Some(sha) = get_env(var).and_then(|v| normalize_sha(&v)) {
-            return Ok(sha);
-        }
+    let mut warnings = Vec::new();
+    if let Some(sha) = resolve_explicit_override(&mut get_env, &mut warnings) {
+        return Ok(ResolvedSha { sha, warnings });
     }
     if let Some(sha) = get_git().and_then(|v| normalize_sha(&v)) {
-        return Ok(sha);
+        return Ok(ResolvedSha { sha, warnings });
     }
     if let Some(sha) = get_vcs_info().and_then(|v| normalize_sha(&v)) {
-        return Ok(sha);
+        return Ok(ResolvedSha { sha, warnings });
     }
     let is_copia_ci = get_env("GITHUB_REPOSITORY")
         .is_some_and(|repo| repo.trim().eq_ignore_ascii_case("paiml/copia"));
     if is_copia_ci {
         if let Some(sha) = get_env("GITHUB_SHA").and_then(|v| normalize_sha(&v)) {
-            return Ok(sha);
+            return Ok(ResolvedSha { sha, warnings });
         }
     }
-    if get_env("COPIA_REQUIRE_COMMIT").as_deref() == Some("1") {
+    let require_commit = get_env("COPIA_REQUIRE_COMMIT").as_deref() == Some("1")
+        || is_copia_tag_release(&mut get_env, is_copia_ci);
+    if require_commit {
         return Err(
-            "COPIA_REQUIRE_COMMIT=1 but no valid git commit SHA found via COPIA_GIT_COMMIT, COPIA_GIT_SHA, local git HEAD, .cargo_vcs_info.json, or paiml/copia GITHUB_SHA",
+            "COPIA_REQUIRE_COMMIT=1 (or paiml/copia tag release) but no valid git commit SHA found via COPIA_GIT_COMMIT, COPIA_GIT_SHA, local git HEAD, .cargo_vcs_info.json, or paiml/copia GITHUB_SHA",
         );
     }
-    Ok("unknown".to_string())
+    Ok(ResolvedSha {
+        sha: "unknown".to_string(),
+        warnings,
+    })
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
@@ -204,10 +257,11 @@ fn push_symbolic_ref_hints(manifest_dir: &Path, head_path: &Path, paths: &mut Ve
 /// Collect existing paths that Cargo should watch via `cargo:rerun-if-changed=`.
 ///
 /// Always includes `.cargo_vcs_info.json` if present. When `manifest_dir` is a
-/// git root, watches `HEAD`, `packed-refs`, `logs/HEAD`, the loose symbolic ref
-/// (if present), and the nearest existing ancestor directory of the symbolic
-/// ref (so a commit made after `git pack-refs --all` still triggers a rebuild
-/// when git creates a new loose ref file).
+/// git root, watches `HEAD`, `packed-refs`, `logs/HEAD`, `reftable/tables.list`
+/// (and `reftable` dir for reftable-backed repos), the loose symbolic ref (if
+/// present), and the nearest existing ancestor directory of the symbolic ref
+/// (so a commit made after `git pack-refs --all` still triggers a rebuild when
+/// git creates a new loose ref file).
 #[must_use]
 pub fn collect_rerun_paths(manifest_dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -222,7 +276,12 @@ pub fn collect_rerun_paths(manifest_dir: &Path) -> Vec<PathBuf> {
     };
     push_unique_existing(&mut paths, head_path.clone());
 
-    for rel in ["packed-refs", "logs/HEAD"] {
+    for rel in [
+        "packed-refs",
+        "logs/HEAD",
+        "reftable/tables.list",
+        "reftable",
+    ] {
         if let Some(p) = git_path(manifest_dir, rel) {
             push_unique_existing(&mut paths, p);
         }

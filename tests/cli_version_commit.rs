@@ -12,6 +12,8 @@ fn run_isolated_git(dir: &Path, args: &[&str]) {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "test")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "test")
@@ -78,6 +80,13 @@ fn parse_cargo_vcs_info_extracts_sha1_and_falls_through_to_sha256() {
 
 #[test]
 fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
+    let ok_clean = |sha: &str| {
+        Ok(git_sha::ResolvedSha {
+            sha: sha.to_string(),
+            warnings: Vec::new(),
+        })
+    };
+
     let env_all = HashMap::from([
         ("COPIA_GIT_COMMIT", "1111111"),
         ("COPIA_GIT_SHA", "2222222"),
@@ -91,7 +100,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || Some("3333333".to_string()),
             || Some("4444444".to_string()),
         ),
-        Ok("1111111".to_string())
+        ok_clean("1111111")
     );
 
     let env_copia_sha = HashMap::from([("COPIA_GIT_SHA", "2222222")]);
@@ -101,7 +110,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || Some("3333333".to_string()),
             || Some("4444444".to_string()),
         ),
-        Ok("2222222".to_string())
+        ok_clean("2222222")
     );
 
     // Local repo HEAD beats .cargo_vcs_info.json and ambient CI env.
@@ -117,7 +126,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || Some("3333333".to_string()),
             || Some("4444444".to_string()),
         ),
-        Ok("3333333".to_string())
+        ok_clean("3333333")
     );
 
     // .cargo_vcs_info.json beats GITHUB_SHA in tarball installs.
@@ -127,7 +136,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || None,
             || Some("4444444".to_string()),
         ),
-        Ok("4444444".to_string())
+        ok_clean("4444444")
     );
 
     // Generic GIT_SHA / GIT_COMMIT alone are ignored (never stamp foreign builds).
@@ -138,7 +147,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || None,
             || None,
         ),
-        Ok("unknown".to_string())
+        ok_clean("unknown")
     );
 
     // GITHUB_SHA is accepted ONLY when GITHUB_REPOSITORY == paiml/copia.
@@ -152,7 +161,7 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || None,
             || None,
         ),
-        Ok("6666666".to_string())
+        ok_clean("6666666")
     );
 
     let env_foreign_ci = HashMap::from([
@@ -165,19 +174,27 @@ fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
             || None,
             || None,
         ),
-        Ok("unknown".to_string())
+        ok_clean("unknown")
     );
 }
 
 #[test]
-fn resolve_git_sha_skips_invalid_env_values_and_enforces_require_commit() {
+fn resolve_git_sha_warns_on_invalid_override_and_enforces_require_commit() {
     let env = HashMap::from([
         ("COPIA_GIT_COMMIT", "not-a-sha"),
         ("COPIA_GIT_SHA", "ABCDEF9"),
     ]);
-    assert_eq!(
-        git_sha::resolve_git_sha(|k| env.get(k).map(|s| (*s).to_string()), || None, || None),
-        Ok("abcdef9".to_string())
+    let resolved =
+        git_sha::resolve_git_sha(|k| env.get(k).map(|s| (*s).to_string()), || None, || None)
+            .expect("valid COPIA_GIT_SHA fallback");
+    assert_eq!(resolved.sha, "abcdef9");
+    assert!(
+        resolved
+            .warnings
+            .iter()
+            .any(|w| w.contains("COPIA_GIT_COMMIT")),
+        "malformed COPIA_GIT_COMMIT must emit a warning: {:?}",
+        resolved.warnings
     );
 
     let req = HashMap::from([("COPIA_REQUIRE_COMMIT", "1")]);
@@ -186,6 +203,35 @@ fn resolve_git_sha_skips_invalid_env_values_and_enforces_require_commit() {
     assert!(
         err.contains("COPIA_REQUIRE_COMMIT=1"),
         "unexpected err: {err}"
+    );
+
+    // Tagged paiml/copia GitHub Actions releases automatically fail closed without a commit.
+    let tag_ref = HashMap::from([
+        ("GITHUB_REPOSITORY", "paiml/copia"),
+        ("GITHUB_REF", "refs/tags/v0.3.0"),
+    ]);
+    assert!(
+        git_sha::resolve_git_sha(
+            |k| tag_ref.get(k).map(|s| (*s).to_string()),
+            || None,
+            || None
+        )
+        .is_err(),
+        "paiml/copia refs/tags/* build must fail closed when no commit is available"
+    );
+
+    let tag_type = HashMap::from([
+        ("GITHUB_REPOSITORY", "paiml/copia"),
+        ("GITHUB_REF_TYPE", "tag"),
+    ]);
+    assert!(
+        git_sha::resolve_git_sha(
+            |k| tag_type.get(k).map(|s| (*s).to_string()),
+            || None,
+            || None
+        )
+        .is_err(),
+        "paiml/copia GITHUB_REF_TYPE=tag build must fail closed when no commit is available"
     );
 }
 
@@ -239,56 +285,78 @@ fn git_head_sha_refuses_enclosing_parent_repo_and_reads_vcs_info() {
 #[test]
 fn git_head_sha_ignores_inherited_git_dir_env_in_subprocess() {
     if let Ok(target) = std::env::var("COPIA_TEST_GIT_DIR_TARGET") {
+        let foreign_sha =
+            std::env::var("COPIA_TEST_FOREIGN_SHA").expect("COPIA_TEST_FOREIGN_SHA in child");
+        let target_path = Path::new(&target);
         assert!(
             std::env::var_os("GIT_DIR").is_some(),
             "child test must run with GIT_DIR inherited"
         );
+        // Without clearing GIT_DIR, raw `git rev-parse HEAD` inside `target`
+        // is hijacked by the inherited GIT_DIR and returns the foreign commit.
+        let unguarded = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(target_path)
+            .output()
+            .expect("run unguarded git rev-parse HEAD");
+        assert!(
+            unguarded.status.success(),
+            "unguarded git must be hijacked by inherited GIT_DIR"
+        );
         assert_eq!(
-            git_sha::git_head_sha(Path::new(&target)),
-            None,
-            "git_head_sha must ignore inherited GIT_DIR for non-git manifest dir"
+            String::from_utf8_lossy(&unguarded.stdout).trim(),
+            foreign_sha,
+            "unguarded git must resolve foreign repo HEAD via inherited GIT_DIR"
+        );
+        // With `git_sha::git_head_sha`, GIT_DIR is stripped so `target` resolves its own HEAD.
+        let expected_target = std::env::var("COPIA_TEST_TARGET_SHA").ok();
+        assert_eq!(
+            git_sha::git_head_sha(target_path),
+            expected_target,
+            "git_head_sha must strip inherited GIT_DIR and resolve target repo directly"
         );
         return;
     }
 
-    let parent = tempfile::tempdir().expect("parent tempdir");
-    run_isolated_git(parent.path(), &["init", "-q"]);
-    std::fs::write(parent.path().join("a.txt"), "1\n").expect("write");
-    run_isolated_git(parent.path(), &["add", "a.txt"]);
-    run_isolated_git(parent.path(), &["commit", "-q", "-m", "c1"]);
+    let foreign = tempfile::tempdir().expect("foreign tempdir");
+    run_isolated_git(foreign.path(), &["init", "-q"]);
+    std::fs::write(foreign.path().join("f.txt"), "foreign\n").expect("write");
+    run_isolated_git(foreign.path(), &["add", "f.txt"]);
+    run_isolated_git(foreign.path(), &["commit", "-q", "-m", "foreign"]);
+    let foreign_sha = git_sha::git_head_sha(foreign.path()).expect("foreign HEAD");
 
-    let standalone = tempfile::tempdir().expect("standalone non-git tempdir");
-    // Prove raw `git --show-toplevel` WITH `GIT_DIR=<parent>/.git` is fooled
-    // into succeeding on `standalone`, confirming the hazard is real.
-    let poisoned = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(standalone.path())
-        .env("GIT_DIR", parent.path().join(".git"))
-        .env_remove("GIT_WORK_TREE")
-        .output()
-        .expect("run poisoned git");
-    assert!(
-        poisoned.status.success(),
-        "expected poisoned GIT_DIR probe to succeed to prove test validity"
-    );
+    let target = tempfile::tempdir().expect("target tempdir");
+    run_isolated_git(target.path(), &["init", "-q"]);
+    std::fs::write(target.path().join("t.txt"), "target\n").expect("write");
+    run_isolated_git(target.path(), &["add", "t.txt"]);
+    run_isolated_git(target.path(), &["commit", "-q", "-m", "target"]);
+    let target_sha = git_sha::git_head_sha(target.path()).expect("target HEAD");
+    assert_ne!(foreign_sha, target_sha);
 
-    // Spawn a child copy of this test carrying `GIT_DIR=<parent>/.git` in its
-    // real process environment and prove `git_head_sha` strips it and returns None.
+    // Spawn a child copy of this test carrying `GIT_DIR=<foreign>/.git` in its
+    // real process environment: raw `git` returns `foreign_sha`, while
+    // `git_head_sha` clears `GIT_DIR` and returns `target_sha`.
     let child = Command::new(std::env::current_exe().expect("test exe"))
         .args([
             "--exact",
             "git_head_sha_ignores_inherited_git_dir_env_in_subprocess",
         ])
-        .env("COPIA_TEST_GIT_DIR_TARGET", standalone.path())
-        .env("GIT_DIR", parent.path().join(".git"))
+        .env("COPIA_TEST_GIT_DIR_TARGET", target.path())
+        .env("COPIA_TEST_FOREIGN_SHA", &foreign_sha)
+        .env("COPIA_TEST_TARGET_SHA", &target_sha)
+        .env("GIT_DIR", foreign.path().join(".git"))
         .env_remove("GIT_WORK_TREE")
         .output()
         .expect("spawn child test");
+    let child_stdout = String::from_utf8_lossy(&child.stdout);
+    let child_stderr = String::from_utf8_lossy(&child.stderr);
     assert!(
         child.status.success(),
-        "child test with inherited GIT_DIR failed:\n{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr),
+        "child test with inherited GIT_DIR failed:\n{child_stdout}\n{child_stderr}"
+    );
+    assert!(
+        child_stdout.contains("1 passed"),
+        "expected child harness to execute 1 test, got:\n{child_stdout}"
     );
 }
 
@@ -348,6 +416,47 @@ fn collect_rerun_paths_covers_packed_refs_and_detached_head() {
         detached_paths.iter().all(|p| p.exists()),
         "every detached-HEAD rerun path must exist: {detached_paths:?}"
     );
+
+    // Reftable backend support: when `.git/reftable/tables.list` exists, watch it.
+    let reftable_dir = dir.path().join(".git/reftable");
+    std::fs::create_dir_all(&reftable_dir).expect("mkdir reftable");
+    std::fs::write(reftable_dir.join("tables.list"), "0x0-0x1.ref\n").expect("write tables.list");
+    let reftable_paths = git_sha::collect_rerun_paths(dir.path());
+    assert!(
+        reftable_paths
+            .iter()
+            .any(|p| p.ends_with("reftable/tables.list")),
+        "reftable repo must watch reftable/tables.list: {reftable_paths:?}"
+    );
+}
+
+fn run_compiled_build_script(
+    build_bin: &Path,
+    non_git: &Path,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = Command::new(build_bin);
+    cmd.env("CARGO_MANIFEST_DIR", non_git);
+    for var in [
+        "COPIA_GIT_COMMIT",
+        "COPIA_GIT_SHA",
+        "GIT_SHA",
+        "GIT_COMMIT",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "GITHUB_REF",
+        "GITHUB_REF_TYPE",
+        "COPIA_REQUIRE_COMMIT",
+    ] {
+        cmd.env_remove(var);
+    }
+    for var in git_sha::GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("execute compiled build.rs")
 }
 
 #[test]
@@ -373,44 +482,35 @@ fn build_rs_enforces_require_commit_and_emits_expected_directives() {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let run_build = |extra_env: &[(&str, &str)]| {
-        let mut cmd = Command::new(&build_bin);
-        cmd.env("CARGO_MANIFEST_DIR", &non_git);
-        for var in [
-            "COPIA_GIT_COMMIT",
-            "COPIA_GIT_SHA",
-            "GIT_SHA",
-            "GIT_COMMIT",
-            "GITHUB_SHA",
-            "GITHUB_REPOSITORY",
-            "COPIA_REQUIRE_COMMIT",
-        ] {
-            cmd.env_remove(var);
-        }
-        for var in git_sha::GIT_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        cmd.output().expect("execute compiled build.rs")
-    };
-
     // 1. COPIA_REQUIRE_COMMIT=1 with no commit source exits non-zero (fail closed).
-    let fail = run_build(&[("COPIA_REQUIRE_COMMIT", "1")]);
+    let fail = run_compiled_build_script(&build_bin, &non_git, &[("COPIA_REQUIRE_COMMIT", "1")]);
     assert_eq!(
         fail.status.code(),
         Some(1),
         "build.rs must exit 1 when COPIA_REQUIRE_COMMIT=1 and no commit is available"
     );
-    let fail_err = String::from_utf8_lossy(&fail.stderr);
     assert!(
-        fail_err.contains("COPIA_REQUIRE_COMMIT=1"),
-        "expected COPIA_REQUIRE_COMMIT=1 diagnostic in stderr, got: {fail_err}"
+        String::from_utf8_lossy(&fail.stderr).contains("COPIA_REQUIRE_COMMIT=1"),
+        "expected COPIA_REQUIRE_COMMIT=1 diagnostic in stderr"
     );
 
-    // 2. Without COPIA_REQUIRE_COMMIT, bare non-git copy emits unknown.
-    let fallback = run_build(&[]);
+    // 2. Tagged paiml/copia release CI build also fails closed when no commit is available.
+    let tag_fail = run_compiled_build_script(
+        &build_bin,
+        &non_git,
+        &[
+            ("GITHUB_REPOSITORY", "paiml/copia"),
+            ("GITHUB_REF", "refs/tags/v0.3.0"),
+        ],
+    );
+    assert_eq!(
+        tag_fail.status.code(),
+        Some(1),
+        "build.rs must exit 1 on paiml/copia tag release when no commit is available"
+    );
+
+    // 3. Without COPIA_REQUIRE_COMMIT, bare non-git copy emits unknown and all env rerun directives.
+    let fallback = run_compiled_build_script(&build_bin, &non_git, &[]);
     assert!(
         fallback.status.success(),
         "bare non-git build.rs must succeed"
@@ -420,18 +520,68 @@ fn build_rs_enforces_require_commit_and_emits_expected_directives() {
         fallback_out.contains("cargo:rustc-env=COPIA_BUILD_GIT_SHA=unknown\n"),
         "expected unknown fallback in stdout:\n{fallback_out}"
     );
+    for var in [
+        "COPIA_GIT_COMMIT",
+        "COPIA_GIT_SHA",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "GITHUB_REF",
+        "GITHUB_REF_TYPE",
+        "COPIA_REQUIRE_COMMIT",
+    ] {
+        let expected_line = format!("cargo:rerun-if-env-changed={var}\n");
+        assert!(
+            fallback_out.contains(&expected_line),
+            "missing {expected_line:?} in stdout:\n{fallback_out}"
+        );
+    }
 
-    // 3. COPIA_GIT_COMMIT override reaches COPIA_BUILD_GIT_SHA normalized lowercase.
-    let overridden = run_build(&[("COPIA_GIT_COMMIT", "ABCDEF123456")]);
-    assert!(
-        overridden.status.success(),
-        "COPIA_GIT_COMMIT build.rs must succeed"
+    // 4. Malformed COPIA_GIT_COMMIT emits cargo:warning= and falls back to valid COPIA_GIT_SHA.
+    let warned = run_compiled_build_script(
+        &build_bin,
+        &non_git,
+        &[
+            ("COPIA_GIT_COMMIT", "not-a-valid-sha"),
+            ("COPIA_GIT_SHA", "ABCDEF123456"),
+        ],
     );
-    let overridden_out = String::from_utf8_lossy(&overridden.stdout);
+    assert!(warned.status.success(), "fallback build.rs must succeed");
+    let warned_out = String::from_utf8_lossy(&warned.stdout);
     assert!(
-        overridden_out.contains("cargo:rustc-env=COPIA_BUILD_GIT_SHA=abcdef123456\n"),
-        "expected normalized override in stdout:\n{overridden_out}"
+        warned_out.contains("cargo:warning=") && warned_out.contains("COPIA_GIT_COMMIT"),
+        "expected cargo:warning for malformed COPIA_GIT_COMMIT:\n{warned_out}"
     );
+    assert!(
+        warned_out.contains("cargo:rustc-env=COPIA_BUILD_GIT_SHA=abcdef123456\n"),
+        "expected normalized fallback SHA in stdout:\n{warned_out}"
+    );
+
+    // 5. Adding .cargo_vcs_info.json emits cargo:rerun-if-changed and embeds its SHA.
+    let vcs_sha = "0123456789abcdef0123456789abcdef01234567";
+    let vcs_path = non_git.join(".cargo_vcs_info.json");
+    std::fs::write(&vcs_path, format!(r#"{{"git":{{"sha1":"{vcs_sha}"}}}}"#))
+        .expect("write vcs info");
+    let from_vcs = run_compiled_build_script(&build_bin, &non_git, &[]);
+    assert!(from_vcs.status.success(), "vcs info build.rs must succeed");
+    let from_vcs_out = String::from_utf8_lossy(&from_vcs.stdout);
+    assert!(
+        from_vcs_out.contains(&format!("cargo:rerun-if-changed={}\n", vcs_path.display())),
+        "expected rerun-if-changed for .cargo_vcs_info.json:\n{from_vcs_out}"
+    );
+    assert!(
+        from_vcs_out.contains(&format!("cargo:rustc-env=COPIA_BUILD_GIT_SHA={vcs_sha}\n")),
+        "expected vcs SHA in stdout:\n{from_vcs_out}"
+    );
+}
+
+#[cfg(feature = "cli")]
+fn independent_hex_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (7..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -439,45 +589,73 @@ fn build_rs_enforces_require_commit_and_emits_expected_directives() {
 fn cli_version_embeds_independent_head_commit_sha() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // Compute expected SHA independently of build.rs's COPIA_BUILD_GIT_SHA
-    // output (never reading COPIA_BUILD_GIT_SHA from the test environment!).
-    let independent_expected = std::env::var("COPIA_GIT_COMMIT")
+    // Compute the expected SHA without calling ANY `build_support::git_sha`
+    // helper or reading `COPIA_BUILD_GIT_SHA`, so a shared helper bug cannot
+    // mask a failure on both sides.
+    let override_sha = std::env::var("COPIA_GIT_COMMIT")
         .ok()
-        .or_else(|| std::env::var("COPIA_GIT_SHA").ok())
-        .and_then(|v| git_sha::normalize_sha(&v))
+        .and_then(|v| independent_hex_sha(&v))
         .or_else(|| {
-            if git_sha::is_manifest_git_root(manifest_dir) {
-                let mut cmd = Command::new("git");
-                cmd.args(["rev-parse", "HEAD"]).current_dir(manifest_dir);
-                for var in git_sha::GIT_ENV_VARS {
-                    cmd.env_remove(var);
-                }
-                let out = cmd.output().expect("run git rev-parse HEAD directly");
-                assert!(out.status.success(), "git rev-parse HEAD failed");
-                let sha = String::from_utf8(out.stdout)
-                    .expect("utf8 git SHA")
-                    .trim()
-                    .to_ascii_lowercase();
-                assert!(
-                    sha.len() == 40 || sha.len() == 64,
-                    "unexpected git HEAD sha: {sha}"
-                );
-                Some(sha)
-            } else {
-                git_sha::read_cargo_vcs_info(manifest_dir).or_else(|| {
+            std::env::var("COPIA_GIT_SHA")
+                .ok()
+                .and_then(|v| independent_hex_sha(&v))
+        });
+
+    let independent_expected = override_sha.or_else(|| {
+        if manifest_dir.join(".git").exists() {
+            // Inside a git checkout (`.git` dir or worktree file), HEAD MUST resolve
+            // to a real commit SHA — never silently accept `"unknown"`.
+            let mut cmd = Command::new("git");
+            cmd.args(["rev-parse", "HEAD"]).current_dir(manifest_dir);
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            ] {
+                cmd.env_remove(var);
+            }
+            let out = cmd.output().expect("run git rev-parse HEAD directly");
+            assert!(out.status.success(), "git rev-parse HEAD failed");
+            let sha = String::from_utf8(out.stdout)
+                .expect("utf8 git SHA")
+                .trim()
+                .to_ascii_lowercase();
+            assert!(
+                (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "unexpected git HEAD sha: {sha}"
+            );
+            Some(sha)
+        } else {
+            // Non-git source checkout (e.g. extracted crates.io tarball): parse
+            // `.cargo_vcs_info.json` independently or fall back to paiml/copia CI SHA.
+            std::fs::read_to_string(manifest_dir.join(".cargo_vcs_info.json"))
+                .ok()
+                .and_then(|json| {
+                    ["\"sha1\"", "\"sha256\""].into_iter().find_map(|key| {
+                        let idx = json.find(key)?;
+                        let rest = json[idx + key.len()..].trim_start().strip_prefix(':')?;
+                        let quoted = rest.trim_start().strip_prefix('"')?;
+                        let end = quoted.find('"')?;
+                        independent_hex_sha(&quoted[..end])
+                    })
+                })
+                .or_else(|| {
                     let is_copia_ci = std::env::var("GITHUB_REPOSITORY")
                         .ok()
                         .is_some_and(|r| r.trim().eq_ignore_ascii_case("paiml/copia"));
                     if is_copia_ci {
                         std::env::var("GITHUB_SHA")
                             .ok()
-                            .and_then(|v| git_sha::normalize_sha(&v))
+                            .and_then(|v| independent_hex_sha(&v))
                     } else {
                         None
                     }
                 })
-            }
-        });
+        }
+    });
 
     for flag in ["--version", "-V"] {
         let out = Command::new(env!("CARGO_BIN_EXE_copia"))

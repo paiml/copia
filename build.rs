@@ -12,6 +12,8 @@ fn main() {
         "COPIA_GIT_SHA",
         "GITHUB_SHA",
         "GITHUB_REPOSITORY",
+        "GITHUB_REF",
+        "GITHUB_REF_TYPE",
         "COPIA_REQUIRE_COMMIT",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -27,7 +29,12 @@ fn main() {
         || git_sha::git_head_sha(manifest_dir),
         || git_sha::read_cargo_vcs_info(manifest_dir),
     ) {
-        Ok(sha) => println!("cargo:rustc-env=COPIA_BUILD_GIT_SHA={sha}"),
+        Ok(resolved) => {
+            for warning in resolved.warnings {
+                println!("cargo:warning={warning}");
+            }
+            println!("cargo:rustc-env=COPIA_BUILD_GIT_SHA={}", resolved.sha);
+        }
         Err(msg) => {
             eprintln!("error: {msg}");
             std::process::exit(1);
