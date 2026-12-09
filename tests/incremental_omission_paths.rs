@@ -11,6 +11,7 @@
 //! runs the remote command with `bash -c` on this machine, so the remote
 //! root is a plain local directory. Discovery (`find -printf`), `cat`,
 //! `mkdir` and `xargs rm` run for real; only the transport is replaced.
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -49,7 +50,6 @@ fn write_file(root: &Path, rel: &str, data: &[u8]) {
 }
 
 /// Install the fake `ssh` (a bash loopback) in `dir` and return `dir`.
-#[cfg(unix)]
 fn fake_ssh_dir(base: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = base.join("fake-bin");
@@ -102,7 +102,6 @@ fn stderr_of(out: &Output) -> String {
 
 /// Make a FIFO at `path`. A FIFO is an entry copia cannot carry, so it is
 /// counted as an omission on whichever side it sits.
-#[cfg(unix)]
 fn mkfifo(path: &Path) {
     let made = Command::new("mkfifo")
         .arg(path)
@@ -120,7 +119,6 @@ fn mkfifo(path: &Path) {
 /// must not veto deletion, must list the planned delete, and must not touch
 /// the destination.
 #[test]
-#[cfg(unix)]
 fn dry_run_without_omission_exits_zero_and_does_not_veto() {
     let base = tmp("dry-clean");
     let src = base.join("src");
@@ -169,7 +167,6 @@ fn dry_run_without_omission_exits_zero_and_does_not_veto() {
 /// Dry run on an identical tree: the dry-run branch returns `Ok` BEFORE the
 /// "Already up to date" short-circuit, so the run is a plan, not a skip.
 #[test]
-#[cfg(unix)]
 fn dry_run_on_identical_tree_skips_the_up_to_date_short_circuit() {
     let base = tmp("dry-utd");
     let src = base.join("src");
@@ -215,7 +212,6 @@ fn dry_run_on_identical_tree_skips_the_up_to_date_short_circuit() {
 /// the omission error, so the run exits non-zero and says deletions are
 /// vetoed, and the planned delete is not printed.
 #[test]
-#[cfg(unix)]
 fn dry_run_with_omission_is_refused_and_vetoes_delete() {
     let base = tmp("dry-omit");
     let src = base.join("src");
@@ -263,7 +259,6 @@ fn dry_run_with_omission_is_refused_and_vetoes_delete() {
 /// `extract_dst_meta` ("treating as empty"), the file is copied, and the
 /// report counts one sent file and no failures or omissions.
 #[test]
-#[cfg(unix)]
 fn pull_copies_remote_files_and_reports_success() {
     let base = tmp("pull-ok");
     let remote = base.join("remote");
@@ -298,7 +293,6 @@ fn pull_copies_remote_files_and_reports_success() {
 /// local stale file survives, the run exits non-zero, and the omission is
 /// counted in the summary.
 #[test]
-#[cfg(unix)]
 fn pull_with_remote_omission_vetoes_local_delete() {
     let base = tmp("pull-omit");
     let remote = base.join("remote");
@@ -344,7 +338,6 @@ fn pull_with_remote_omission_vetoes_local_delete() {
 /// Pull from an empty remote root with no omission: `run_remote` takes the
 /// "No files found." early return and exits 0 without touching the destination.
 #[test]
-#[cfg(unix)]
 fn pull_from_empty_remote_short_circuits_without_writing() {
     let base = tmp("pull-empty");
     let remote = base.join("remote");
@@ -372,7 +365,6 @@ fn pull_from_empty_remote_short_circuits_without_writing() {
 /// The source scan reports the omission, so the remote stale file is kept,
 /// the run exits non-zero, and the summary counts the omission.
 #[test]
-#[cfg(unix)]
 fn push_with_local_omission_vetoes_remote_delete() {
     let base = tmp("push-omit");
     let src = base.join("src");
@@ -419,7 +411,6 @@ fn push_with_local_omission_vetoes_remote_delete() {
 /// read over the transport, the file is delivered, and the report shows one
 /// sent and no failures or omissions.
 #[test]
-#[cfg(unix)]
 fn push_copies_local_files_and_reports_success() {
     let base = tmp("push-ok");
     let src = base.join("src");
@@ -457,7 +448,6 @@ fn push_copies_local_files_and_reports_success() {
 /// destination as empty, so every source file is new. The first delivery
 /// creates the root, so the copy lands and the run exits 0.
 #[test]
-#[cfg(unix)]
 fn push_with_missing_remote_root_treats_destination_as_empty() {
     let base = tmp("push-noroot");
     let src = base.join("src");
@@ -500,7 +490,6 @@ fn push_with_missing_remote_root_treats_destination_as_empty() {
 /// `xargs rm` over the transport, the stale remote file is removed, the fresh
 /// file arrives, and the summary counts one deleted and no omissions.
 #[test]
-#[cfg(unix)]
 fn push_delete_without_omission_removes_remote_stale_file() {
     let base = tmp("push-delete");
     let src = base.join("src");
@@ -542,7 +531,6 @@ fn push_delete_without_omission_removes_remote_stale_file() {
 /// Pull `--delete` with a clean remote: the Pull arm of `apply_remote_deletes`
 /// removes the local stale file and the summary counts it as deleted.
 #[test]
-#[cfg(unix)]
 fn pull_delete_without_omission_removes_local_stale_file() {
     let base = tmp("pull-delete");
     let remote = base.join("remote");
@@ -584,7 +572,6 @@ fn pull_delete_without_omission_removes_local_stale_file() {
 /// Push dry run with no omission: `run_remote` returns from `check_early_exit`
 /// with `Ok`, lists the planned remote delete, and touches nothing remotely.
 #[test]
-#[cfg(unix)]
 fn push_dry_run_without_omission_lists_delete_and_leaves_remote_alone() {
     let base = tmp("push-dry");
     let src = base.join("src");
@@ -630,7 +617,6 @@ fn push_dry_run_without_omission_lists_delete_and_leaves_remote_alone() {
 /// Pull dry run with no omission: the remote-side early return lists the
 /// planned local delete and leaves the local tree as it was.
 #[test]
-#[cfg(unix)]
 fn pull_dry_run_without_omission_lists_delete_and_leaves_local_alone() {
     let base = tmp("pull-dry");
     let remote = base.join("remote");
@@ -669,7 +655,6 @@ fn pull_dry_run_without_omission_lists_delete_and_leaves_local_alone() {
 /// Push twice: the second run finds identical metadata on both sides, so
 /// `check_early_exit` takes the "Already up to date" branch for a remote pair.
 #[test]
-#[cfg(unix)]
 fn push_to_identical_remote_reports_already_up_to_date() {
     let base = tmp("push-utd");
     let src = base.join("src");
@@ -702,7 +687,6 @@ fn push_to_identical_remote_reports_already_up_to_date() {
 /// Pull twice: the second pull sees identical metadata on both sides and
 /// takes the remote "Already up to date" early exit.
 #[test]
-#[cfg(unix)]
 fn pull_from_identical_remote_reports_already_up_to_date() {
     let base = tmp("pull-utd");
     let remote = base.join("remote");
@@ -736,7 +720,6 @@ fn pull_from_identical_remote_reports_already_up_to_date() {
 /// `spawn_transfers` records the failure (the `record_err` arm), the run
 /// counts it, exits non-zero, and never installs the file.
 #[test]
-#[cfg(unix)]
 fn push_transfer_failure_is_counted_and_fails_the_run() {
     let base = tmp("push-fail");
     let src = base.join("src");
@@ -780,7 +763,6 @@ fn push_transfer_failure_is_counted_and_fails_the_run() {
 /// DIRECTORY: `deliver_local` fails at the copy, `run_local` records the
 /// failure (the `record_err` arm), and the run exits non-zero.
 #[test]
-#[cfg(unix)]
 fn local_transfer_failure_is_counted_and_fails_the_run() {
     let base = tmp("local-fail");
     let src = base.join("src");
@@ -819,7 +801,6 @@ fn local_transfer_failure_is_counted_and_fails_the_run() {
 /// `--verbose` adds the `source -> destination` line to stderr after the
 /// summary (the verbose arm of `report`).
 #[test]
-#[cfg(unix)]
 fn verbose_report_names_both_endpoints() {
     let base = tmp("verbose");
     let src = base.join("src");
@@ -842,6 +823,117 @@ fn verbose_report_names_both_endpoints() {
         stderr.contains(&format!("{} -> {}", src.display(), dst.display())),
         "the verbose report must name both endpoints\nstderr:\n{stderr}"
     );
+
+    fs::remove_dir_all(&base).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Destination-side fail-safe (`extract_dst_meta`, doc on `Discovery` in
+// `src/bin/copia/meta.rs`): an omitted destination entry is logged, never
+// deleted, and does not by itself fail the run.
+// ---------------------------------------------------------------------------
+
+/// Source holds `good.txt`. The destination holds `sub/stale.txt` (a file
+/// copia should delete) and `sub/pipe` (a FIFO that copia counts as an omitted
+/// destination entry).
+fn dest_omission_fixture(base: &Path) -> (PathBuf, PathBuf) {
+    let src = base.join("src");
+    let dst = base.join("dst");
+    write_file(&src, "good.txt", b"fresh");
+    write_file(&dst, "sub/stale.txt", b"stale");
+    mkfifo(&dst.join("sub/pipe"));
+    (src, dst)
+}
+
+/// Shared assertions for the destination-omission run: the warning names the
+/// fail-safe, the stale file is deleted, the omitted FIFO is still there, and
+/// the run exits 0 with `0 omitted` (the omission is on the destination only).
+fn assert_dest_omission_fail_safe(out: &Output, stale: &Path, pipe: &Path, label: &str) {
+    use std::os::unix::fs::FileTypeExt;
+    let stdout = stdout_of(out);
+    let stderr = stderr_of(out);
+    assert!(
+        out.status.success(),
+        "{label}: a destination-only omission must exit 0\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("destination scan of")
+            && stderr.contains("omitted 1 entry/entries")
+            && stderr.contains("omitted destination paths are never deleted"),
+        "{label}: the destination omission must be logged as a fail-safe warning\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Complete: 1 sent, 0 skipped, 1 deleted, 0 failed, 0 omitted"),
+        "{label}: summary must count the stale delete and no source omission\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stale.exists(),
+        "{label}: the stale destination file must be deleted"
+    );
+    let meta = fs::symlink_metadata(pipe).unwrap_or_else(|e| {
+        panic!("{label}: the omitted destination FIFO must survive the run: {e}")
+    });
+    assert!(
+        meta.file_type().is_fifo(),
+        "{label}: the omitted destination entry must remain a FIFO, untouched"
+    );
+}
+
+/// Local -> local `sync --delete` with an omitted destination FIFO beside a
+/// stale destination file: the stale file goes, the FIFO is never deleted, and
+/// the run exits 0 with the fail-safe warning.
+#[test]
+fn local_delete_never_removes_omitted_destination_entry() {
+    let base = tmp("dest-omit-local");
+    let (src, dst) = dest_omission_fixture(&base);
+
+    let out = run_copia(
+        &[
+            "sync".into(),
+            "-r".into(),
+            "--delete".into(),
+            src.display().to_string(),
+            dst.display().to_string(),
+        ],
+        None,
+    );
+    assert_dest_omission_fail_safe(
+        &out,
+        &dst.join("sub/stale.txt"),
+        &dst.join("sub/pipe"),
+        "local",
+    );
+    assert_eq!(fs::read(dst.join("good.txt")).unwrap(), b"fresh");
+
+    fs::remove_dir_all(&base).ok();
+}
+
+/// Push `sync --delete` over the fake-ssh transport with the same destination
+/// layout: the remote stale file is deleted through `apply_remote_deletes`, the
+/// remote FIFO is never deleted, and the run exits 0 with the fail-safe warning.
+#[test]
+fn push_delete_never_removes_omitted_remote_entry() {
+    let base = tmp("dest-omit-push");
+    let (src, remote) = dest_omission_fixture(&base);
+    let fake = fake_ssh_dir(&base);
+
+    let out = run_copia(
+        &[
+            "sync".into(),
+            "-r".into(),
+            "--delete".into(),
+            src.display().to_string(),
+            format!("fakehost:{}", remote.display()),
+        ],
+        Some(&fake),
+    );
+    assert_dest_omission_fail_safe(
+        &out,
+        &remote.join("sub/stale.txt"),
+        &remote.join("sub/pipe"),
+        "push",
+    );
+    assert_eq!(fs::read(remote.join("good.txt")).unwrap(), b"fresh");
 
     fs::remove_dir_all(&base).ok();
 }
