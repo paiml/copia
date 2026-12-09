@@ -350,6 +350,90 @@ fn collect_rerun_paths_covers_packed_refs_and_detached_head() {
     );
 }
 
+#[test]
+fn build_rs_enforces_require_commit_and_emits_expected_directives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let build_bin = dir.path().join("copia_build_script");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let non_git = dir.path().join("non_git_pkg");
+    std::fs::create_dir_all(&non_git).expect("mkdir non_git");
+
+    let compile = Command::new("rustc")
+        .args(["--edition", "2021"])
+        .env("CARGO_MANIFEST_DIR", &non_git)
+        .arg(manifest_dir.join("build.rs"))
+        .arg("-o")
+        .arg(&build_bin)
+        .output()
+        .expect("compile build.rs with rustc");
+    assert!(
+        compile.status.success(),
+        "rustc failed to compile build.rs:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run_build = |extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(&build_bin);
+        cmd.env("CARGO_MANIFEST_DIR", &non_git);
+        for var in [
+            "COPIA_GIT_COMMIT",
+            "COPIA_GIT_SHA",
+            "GIT_SHA",
+            "GIT_COMMIT",
+            "GITHUB_SHA",
+            "GITHUB_REPOSITORY",
+            "COPIA_REQUIRE_COMMIT",
+        ] {
+            cmd.env_remove(var);
+        }
+        for var in git_sha::GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("execute compiled build.rs")
+    };
+
+    // 1. COPIA_REQUIRE_COMMIT=1 with no commit source exits non-zero (fail closed).
+    let fail = run_build(&[("COPIA_REQUIRE_COMMIT", "1")]);
+    assert_eq!(
+        fail.status.code(),
+        Some(1),
+        "build.rs must exit 1 when COPIA_REQUIRE_COMMIT=1 and no commit is available"
+    );
+    let fail_err = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        fail_err.contains("COPIA_REQUIRE_COMMIT=1"),
+        "expected COPIA_REQUIRE_COMMIT=1 diagnostic in stderr, got: {fail_err}"
+    );
+
+    // 2. Without COPIA_REQUIRE_COMMIT, bare non-git copy emits unknown.
+    let fallback = run_build(&[]);
+    assert!(
+        fallback.status.success(),
+        "bare non-git build.rs must succeed"
+    );
+    let fallback_out = String::from_utf8_lossy(&fallback.stdout);
+    assert!(
+        fallback_out.contains("cargo:rustc-env=COPIA_BUILD_GIT_SHA=unknown\n"),
+        "expected unknown fallback in stdout:\n{fallback_out}"
+    );
+
+    // 3. COPIA_GIT_COMMIT override reaches COPIA_BUILD_GIT_SHA normalized lowercase.
+    let overridden = run_build(&[("COPIA_GIT_COMMIT", "ABCDEF123456")]);
+    assert!(
+        overridden.status.success(),
+        "COPIA_GIT_COMMIT build.rs must succeed"
+    );
+    let overridden_out = String::from_utf8_lossy(&overridden.stdout);
+    assert!(
+        overridden_out.contains("cargo:rustc-env=COPIA_BUILD_GIT_SHA=abcdef123456\n"),
+        "expected normalized override in stdout:\n{overridden_out}"
+    );
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn cli_version_embeds_independent_head_commit_sha() {
@@ -380,7 +464,18 @@ fn cli_version_embeds_independent_head_commit_sha() {
                 );
                 Some(sha)
             } else {
-                git_sha::read_cargo_vcs_info(manifest_dir)
+                git_sha::read_cargo_vcs_info(manifest_dir).or_else(|| {
+                    let is_copia_ci = std::env::var("GITHUB_REPOSITORY")
+                        .ok()
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("paiml/copia"));
+                    if is_copia_ci {
+                        std::env::var("GITHUB_SHA")
+                            .ok()
+                            .and_then(|v| git_sha::normalize_sha(&v))
+                    } else {
+                        None
+                    }
+                })
             }
         });
 
