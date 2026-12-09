@@ -9,7 +9,9 @@
 //! `MetaMap` diff and reuse atomic delivery for concurrency-safe writes.
 
 use super::dir_sync::{create_local_dirs, transfer_file_from_remote, TransferProgress};
-use super::meta::{discover_local_with_meta, discover_remote_with_meta, set_local_mtime};
+use super::meta::{
+    discover_local_with_meta, discover_remote_with_meta, set_local_mtime, Discovery,
+};
 use super::plan::{build_plan, MetaMap, SyncPlan};
 use super::transfer::{
     collect_dirs, create_remote_dirs, format_bytes, join_handles, transfer_file_to_remote,
@@ -62,14 +64,79 @@ fn tmp_path(dst: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn omission_error(omitted: usize, delete_vetoed: bool) -> Box<dyn std::error::Error> {
+    let suffix = if delete_vetoed {
+        " (deletions vetoed)"
+    } else {
+        ""
+    };
+    format!("{omitted} source entry/entries omitted{suffix}").into()
+}
+
+fn check_early_exit(
+    src_len: usize,
+    plan: &SyncPlan,
+    omitted: usize,
+    dry_run: bool,
+) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    if dry_run {
+        return Some(if omitted > 0 {
+            Err(omission_error(omitted, plan.delete_vetoed))
+        } else {
+            Ok(())
+        });
+    }
+    if plan.transfer.is_empty() && plan.delete.is_empty() && omitted == 0 {
+        println!("Already up to date ({src_len} files).");
+        return Some(Ok(()));
+    }
+    None
+}
+
+fn extract_dst_meta(res: Result<Discovery, Box<dyn std::error::Error>>, label: &str) -> MetaMap {
+    match res {
+        Ok(d) => {
+            if d.omitted > 0 {
+                eprintln!(
+                    "Warning: destination scan of {label} omitted {} entry/entries \
+                     (fail-safe: omitted destination paths are never deleted)",
+                    d.omitted
+                );
+            }
+            d.meta
+        }
+        Err(e) => {
+            eprintln!("Note: destination scan of {label} unavailable ({e}); treating as empty");
+            MetaMap::new()
+        }
+    }
+}
+
 /// Emit the quick-check summary; in dry-run also list every planned action.
-fn print_plan(plan: &SyncPlan, dry_run: bool) {
-    eprintln!(
-        "Plan: {} to transfer, {} unchanged (skipped), {} to delete",
-        plan.transfer.len(),
-        plan.skipped,
-        plan.delete.len()
-    );
+fn print_plan(plan: &SyncPlan, omitted: usize, dry_run: bool) {
+    if plan.delete_vetoed {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), 0 to delete (vetoed: {} omitted)",
+            plan.transfer.len(),
+            plan.skipped,
+            omitted
+        );
+    } else if omitted > 0 {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), {} to delete ({} omitted)",
+            plan.transfer.len(),
+            plan.skipped,
+            plan.delete.len(),
+            omitted
+        );
+    } else {
+        eprintln!(
+            "Plan: {} to transfer, {} unchanged (skipped), {} to delete",
+            plan.transfer.len(),
+            plan.skipped,
+            plan.delete.len()
+        );
+    }
     if dry_run {
         for p in &plan.transfer {
             println!("send   {}", p.display());
@@ -81,11 +148,33 @@ fn print_plan(plan: &SyncPlan, dry_run: bool) {
     }
 }
 
-/// Final report; errors if any file failed to transfer (non-zero exit).
+fn report_outcome(
+    failed: u64,
+    omitted: usize,
+    delete_vetoed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let suffix = if delete_vetoed {
+        " (deletions vetoed)"
+    } else {
+        ""
+    };
+    match (failed, omitted) {
+        (0, 0) => Ok(()),
+        (f, 0) => Err(format!("{f} file(s) failed to transfer").into()),
+        (0, o) => Err(omission_error(o, delete_vetoed)),
+        (f, o) => Err(format!(
+            "{f} file(s) failed to transfer, {o} source entry/entries omitted{suffix}"
+        )
+        .into()),
+    }
+}
+
+/// Final report; errors if any file failed to transfer or any source entry was omitted.
 fn report(
     start: Instant,
     progress: &TransferProgress,
     plan: &SyncPlan,
+    omitted: usize,
     src_desc: &str,
     dst_desc: &str,
     verbose: bool,
@@ -93,11 +182,12 @@ fn report(
     let elapsed = start.elapsed();
     let tx = progress.bytes();
     println!(
-        "\nComplete: {} sent, {} skipped, {} deleted, {} failed",
+        "\nComplete: {} sent, {} skipped, {} deleted, {} failed, {} omitted",
         progress.done(),
         plan.skipped,
         plan.delete.len(),
-        progress.failed()
+        progress.failed(),
+        omitted
     );
     println!(
         "Transferred {} in {:.1}s ({}/s)",
@@ -108,10 +198,7 @@ fn report(
     if verbose {
         eprintln!("{src_desc} -> {dst_desc}");
     }
-    if progress.failed() > 0 {
-        return Err(format!("{} file(s) failed to transfer", progress.failed()).into());
-    }
-    Ok(())
+    report_outcome(progress.failed(), omitted, plan.delete_vetoed)
 }
 
 /// The `(source, destination)` labels for this direction, as an operator sees
@@ -145,18 +232,21 @@ async fn discover_both(
     host: &str,
     remote_root: &str,
     local_root: &Path,
-) -> Result<(MetaMap, MetaMap), Box<dyn std::error::Error>> {
+) -> Result<(Discovery, MetaMap), Box<dyn std::error::Error>> {
     match dir {
         Dir::Push => {
             let local = discover_local_with_meta(local_root)?;
-            let remote = discover_remote_with_meta(host, remote_root)
-                .await
-                .unwrap_or_default();
+            let remote_label = format!("{host}:{remote_root}");
+            let remote = extract_dst_meta(
+                discover_remote_with_meta(host, remote_root).await,
+                &remote_label,
+            );
             Ok((local, remote))
         }
         Dir::Pull => {
             let remote = discover_remote_with_meta(host, remote_root).await?;
-            let local = discover_local_with_meta(local_root).unwrap_or_default();
+            let local_label = local_root.display().to_string();
+            let local = extract_dst_meta(discover_local_with_meta(local_root), &local_label);
             Ok((remote, local))
         }
     }
@@ -236,21 +326,19 @@ async fn run_remote(
     let (src_desc, dst_desc) = endpoint_descriptions(dir, host, remote_root, local_root);
     eprintln!("Scanning {src_desc} and {dst_desc}...");
 
-    let (src_meta, dst_meta) = discover_both(dir, host, remote_root, local_root).await?;
-    // Empty source short-circuits (unless mirroring, where empty source is a
-    // legitimate "delete everything on the destination").
-    if src_meta.is_empty() && !opts.delete {
+    let (src_scan, dst_meta) = discover_both(dir, host, remote_root, local_root).await?;
+    let src_meta = src_scan.meta;
+    let omitted = src_scan.omitted;
+    // Empty source short-circuits only when no source entries were omitted
+    // (and unless mirroring, where an empty clean source deletes stale dest files).
+    if src_meta.is_empty() && omitted == 0 && !opts.delete {
         eprintln!("No files found.");
         return Ok(());
     }
-    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete);
-    print_plan(&plan, opts.dry_run);
-    if opts.dry_run {
-        return Ok(());
-    }
-    if plan.transfer.is_empty() && plan.delete.is_empty() {
-        println!("Already up to date ({} files).", src_meta.len());
-        return Ok(());
+    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    print_plan(&plan, omitted, opts.dry_run);
+    if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
+        return res;
     }
 
     let dirs = collect_dirs(&plan.transfer);
@@ -267,10 +355,20 @@ async fn run_remote(
     );
     join_handles(handles).await;
 
-    if !plan.delete.is_empty() {
+    if plan.delete_vetoed {
+        eprintln!("IO error encountered ({omitted} omitted) — skipping file deletion");
+    } else if !plan.delete.is_empty() {
         apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
     }
-    report(start, &progress, &plan, &src_desc, &dst_desc, opts.verbose)
+    report(
+        start,
+        &progress,
+        &plan,
+        omitted,
+        &src_desc,
+        &dst_desc,
+        opts.verbose,
+    )
 }
 
 /// Atomic pull: stream to a `.copia-tmp` sibling, rename into place, set mtime.
@@ -340,20 +438,19 @@ async fn run_local(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     eprintln!("Scanning {} and {}...", src.display(), dst.display());
-    let src_meta = discover_local_with_meta(src)?;
-    if src_meta.is_empty() && !opts.delete {
+    let src_scan = discover_local_with_meta(src)?;
+    let src_meta = src_scan.meta;
+    let omitted = src_scan.omitted;
+    if src_meta.is_empty() && omitted == 0 && !opts.delete {
         eprintln!("No files found.");
         return Ok(());
     }
-    let dst_meta = discover_local_with_meta(dst).unwrap_or_default();
-    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete);
-    print_plan(&plan, opts.dry_run);
-    if opts.dry_run {
-        return Ok(());
-    }
-    if plan.transfer.is_empty() && plan.delete.is_empty() {
-        println!("Already up to date ({} files).", src_meta.len());
-        return Ok(());
+    let dst_label = dst.display().to_string();
+    let dst_meta = extract_dst_meta(discover_local_with_meta(dst), &dst_label);
+    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    print_plan(&plan, omitted, opts.dry_run);
+    if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
+        return res;
     }
 
     // Create EVERY directory in the source, not only the ones that happen to
@@ -386,7 +483,9 @@ async fn run_local(
     }
     join_handles(handles).await;
 
-    if !plan.delete.is_empty() {
+    if plan.delete_vetoed {
+        eprintln!("IO error encountered ({omitted} omitted) — skipping file deletion");
+    } else if !plan.delete.is_empty() {
         for rel in &plan.delete {
             let _ = std::fs::remove_file(dst.join(rel));
         }
@@ -396,6 +495,7 @@ async fn run_local(
         start,
         &progress,
         &plan,
+        omitted,
         &src.display().to_string(),
         &dst.display().to_string(),
         opts.verbose,
@@ -621,8 +721,60 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
         // no temp file left behind
         assert!(!tmp_path(&dst).exists());
-        let m = discover_local_with_meta(&base).unwrap();
-        assert_eq!(m[&PathBuf::from("d")].mtime, 1_600_000_000);
+        let d = discover_local_with_meta(&base).unwrap();
+        assert_eq!(d.omitted, 0);
+        assert_eq!(d.meta[&PathBuf::from("d")].mtime, 1_600_000_000);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn extract_dst_meta_and_report_outcome_cover_all_branches() {
+        let mut m = MetaMap::new();
+        m.insert(
+            PathBuf::from("a.txt"),
+            crate::plan::FileMeta { size: 3, mtime: 10 },
+        );
+        assert_eq!(
+            extract_dst_meta(
+                Ok(Discovery {
+                    meta: m.clone(),
+                    omitted: 0,
+                }),
+                "dst",
+            ),
+            m
+        );
+        assert_eq!(
+            extract_dst_meta(
+                Ok(Discovery {
+                    meta: m.clone(),
+                    omitted: 2,
+                }),
+                "dst",
+            ),
+            m
+        );
+        let err: Result<Discovery, Box<dyn std::error::Error>> = Err("missing".into());
+        assert!(extract_dst_meta(err, "dst").is_empty());
+
+        assert!(report_outcome(0, 0, false).is_ok());
+        assert!(report_outcome(1, 0, false)
+            .unwrap_err()
+            .to_string()
+            .contains("1 file(s) failed"));
+        assert_eq!(
+            report_outcome(0, 1, false).unwrap_err().to_string(),
+            "1 source entry/entries omitted"
+        );
+        assert_eq!(
+            report_outcome(0, 1, true).unwrap_err().to_string(),
+            "1 source entry/entries omitted (deletions vetoed)"
+        );
+        let both = report_outcome(1, 2, true).unwrap_err().to_string();
+        assert!(
+            both.contains("1 file(s) failed")
+                && both.contains("2 source entry/entries omitted")
+                && both.contains("(deletions vetoed)")
+        );
     }
 }

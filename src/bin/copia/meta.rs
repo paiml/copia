@@ -84,85 +84,232 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
-/// Walk a local tree and stat every file into a `MetaMap` of relative paths.
-pub fn discover_local_with_meta(root: &Path) -> Result<MetaMap, Box<dyn std::error::Error>> {
-    let mut out = MetaMap::new();
-    for rel in discover_local_files(root)? {
-        // symlink_metadata, not metadata: `metadata` FOLLOWS the link, so a
-        // DANGLING symlink errors and the `if let Ok` silently drops it from
-        // the plan — copia then omits a path rsync -a faithfully recreates.
-        // Caught by the rsync differential harness on the `dangling-symlink`
-        // shape. A symlink's own size/mtime is the right quick-check value
-        // anyway; `deliver_local` recreates it as a link regardless.
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&rel)) {
-            out.insert(
-                rel,
-                FileMeta {
-                    size: meta.len(),
-                    mtime: mtime_secs(&meta),
-                },
-            );
+/// Result of scanning a tree for sync planning.
+///
+/// `omitted` is copia's equivalent of rsync's `io_error` bit: any walk error,
+/// stat failure, entry kind that cannot be carried (FIFO/socket/device),
+/// malformed/non-UTF-8 remote listing record, or non-zero remote `find` exit
+/// increments `omitted`. Omissions are counted conservatively during discovery
+/// before `--exclude` filtering.
+///
+/// On the **source** side, any non-zero count poisons `--delete` for the entire
+/// run, appears in the summary, and forces a non-zero exit code. On the
+/// **destination** side, omissions are logged and fail safe (an omitted
+/// destination path is never deleted because deletions only target paths
+/// observed on the destination).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub meta: MetaMap,
+    pub omitted: usize,
+}
+
+fn read_dir_paths(dir: &Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+    let rd = std::fs::read_dir(dir)?;
+    Ok(rd.map(|e| e.map(|de| de.path())).collect())
+}
+
+fn classify_local_entry(
+    root: &Path,
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    dirs: &mut Vec<PathBuf>,
+    out: &mut Discovery,
+) {
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        dirs.push(path);
+    } else if ft.is_symlink() || ft.is_file() {
+        match path.strip_prefix(root) {
+            Ok(rel) => {
+                out.meta.insert(
+                    rel.to_path_buf(),
+                    FileMeta {
+                        size: meta.len(),
+                        mtime: mtime_secs(meta),
+                    },
+                );
+            }
+            Err(e) => {
+                eprintln!("Warning: cannot relativize {}: {e}", path.display());
+                out.omitted = out.omitted.saturating_add(1);
+            }
         }
+    } else {
+        eprintln!(
+            "Warning: omitting unsupported entry kind ({}) at {}",
+            kind_tag(ft),
+            path.display()
+        );
+        out.omitted = out.omitted.saturating_add(1);
+    }
+}
+
+fn process_dir_entries<S>(
+    root: &Path,
+    dir: &Path,
+    entries: Vec<std::io::Result<PathBuf>>,
+    stat_path: &mut S,
+    dirs: &mut Vec<PathBuf>,
+    out: &mut Discovery,
+) where
+    S: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+{
+    for entry in entries {
+        let path = match entry {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Warning: directory entry error in {}: {e}", dir.display());
+                out.omitted = out.omitted.saturating_add(1);
+                continue;
+            }
+        };
+        match stat_path(&path) {
+            Ok(meta) => classify_local_entry(root, path, &meta, dirs, out),
+            Err(e) => {
+                eprintln!("Warning: cannot stat {}: {e}", path.display());
+                out.omitted = out.omitted.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn walk_local_meta_with<R, S>(
+    root: &Path,
+    mut read_entries: R,
+    mut stat_path: S,
+) -> Result<Discovery, Box<dyn std::error::Error>>
+where
+    R: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<PathBuf>>>,
+    S: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+{
+    let mut out = Discovery::default();
+    let mut dirs = vec![root.to_path_buf()];
+
+    while let Some(dir) = dirs.pop() {
+        let entries = match read_entries(&dir) {
+            Ok(e) => e,
+            Err(e) if dir == root => return Err(e.into()),
+            Err(e) => {
+                eprintln!("Warning: cannot read directory {}: {e}", dir.display());
+                out.omitted = out.omitted.saturating_add(1);
+                continue;
+            }
+        };
+        process_dir_entries(root, &dir, entries, &mut stat_path, &mut dirs, &mut out);
     }
     Ok(out)
 }
 
-/// List a remote tree with size+mtime in one `find -printf` over SSH.
+/// Walk a local tree and stat every entry into a [`Discovery`], counting any
+/// subdirectory walk error, stat failure, or unsupported entry kind as omitted.
+pub fn discover_local_with_meta(root: &Path) -> Result<Discovery, Box<dyn std::error::Error>> {
+    walk_local_meta_with(root, read_dir_paths, |p| std::fs::symlink_metadata(p))
+}
+
+fn stderr_indicates_walk_error(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("input/output error")
+}
+
+/// Interpret the exit status and output of a remote `LC_ALL=C find` listing.
+///
+/// The remote command runs `cd <root> || exit 2; LC_ALL=C find . ! -type d -printf ...`:
+/// - `Some(0)`: clean walk; parse stdout (malformed/unsupported entries still
+///   increment `omitted`).
+/// - `Some(1)` with non-empty stdout or a walk/permission stderr diagnostic:
+///   GNU `find` hit a traversal/stat error (e.g., unreadable subdirectory) and
+///   emitted a partial listing; keep readable entries and increment `omitted`.
+/// - `Some(1)` with empty stdout and no walk error (e.g., non-GNU BSD/BusyBox
+///   `find` rejecting `-printf`) or any other status (`Some(2)` from `cd`,
+///   `Some(255)` from SSH, signal `None`): fatal error.
+pub fn interpret_remote_listing(
+    host: &str,
+    remote_root: &str,
+    status_code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Discovery, Box<dyn std::error::Error>> {
+    match status_code {
+        Some(0) => Ok(parse_remote_meta_output(stdout)),
+        Some(1) if !stdout.is_empty() || stderr_indicates_walk_error(stderr) => {
+            let stderr_str = String::from_utf8_lossy(stderr);
+            eprintln!("Warning: partial listing for {host}:{remote_root} (exit 1): {stderr_str}");
+            let mut disc = parse_remote_meta_output(stdout);
+            disc.omitted = disc.omitted.saturating_add(1);
+            Ok(disc)
+        }
+        _ => {
+            let stderr_str = String::from_utf8_lossy(stderr);
+            Err(format!("Failed to list {host}:{remote_root}: {stderr_str}").into())
+        }
+    }
+}
+
+/// List a remote tree with entry kind+size+mtime in one `LC_ALL=C find -printf` over SSH.
 pub async fn discover_remote_with_meta(
     host: &str,
     remote_root: &str,
-) -> Result<MetaMap, Box<dyn std::error::Error>> {
+) -> Result<Discovery, Box<dyn std::error::Error>> {
     let escaped = remote_root.replace('\\', "\\\\").replace('\'', "\\'");
-    // %s size, %T@ mtime (float secs), %p path — TAB-separated, NUL-terminated.
     let output = tokio::process::Command::new("ssh")
         .arg(host)
         .arg(format!(
-            // `! -type d`, NOT `-type f`. The previous form enumerated regular
-            // files ONLY, so a symlink, FIFO, socket or device on a remote tree
-            // was invisible to every plan built from this listing — and a
-            // destination missing one read as agreement, the same omission that
-            // made `copia verify` certify a lost FIFO locally.
-            //
-            // Directories are excluded because they are handled separately;
-            // everything else is an ENTRY and must be visible even when copia
-            // cannot carry it. `find` does not follow symlinks by default, so
-            // %s/%T@ describe the link itself rather than its target.
-            "cd $'{escaped}' && find . ! -type d -printf '%s\\t%T@\\t%p\\0'"
+            "cd $'{escaped}' || exit 2; LC_ALL=C find . ! -type d -printf '%y\\t%s\\t%T@\\t%p\\0'"
         ))
         .output()
         .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Failed to list {host}:{remote_root}: {stderr}").into());
-    }
-    Ok(parse_remote_meta_output(&output.stdout))
+    interpret_remote_listing(
+        host,
+        remote_root,
+        output.status.code(),
+        &output.stdout,
+        &output.stderr,
+    )
 }
 
-/// Parse NUL-terminated `size\tmtime\t./path` records into a `MetaMap`.
-pub fn parse_remote_meta_output(stdout: &[u8]) -> MetaMap {
-    let mut out = MetaMap::new();
+fn parse_size_mtime_path(size: &str, mtime: &str, path: &str) -> Option<(PathBuf, FileMeta)> {
+    let size = size.parse::<u64>().ok()?;
+    let mtime = mtime.split('.').next()?.parse::<i64>().ok()?;
+    let rel = path.strip_prefix("./").unwrap_or(path);
+    if rel.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(rel), FileMeta { size, mtime }))
+}
+
+fn parse_remote_record(entry: &[u8]) -> Option<(PathBuf, FileMeta)> {
+    let s = std::str::from_utf8(entry).ok()?;
+    let mut probe = s.splitn(2, '\t');
+    let (first, tail) = (probe.next()?, probe.next()?);
+    if first.len() == 1 && !first.as_bytes()[0].is_ascii_digit() {
+        if first != "f" && first != "l" {
+            return None;
+        }
+        let mut rest = tail.splitn(3, '\t');
+        parse_size_mtime_path(rest.next()?, rest.next()?, rest.next()?)
+    } else {
+        let mut rest = tail.splitn(2, '\t');
+        parse_size_mtime_path(first, rest.next()?, rest.next()?)
+    }
+}
+
+/// Parse NUL-terminated `[kind\t]size\tmtime\t./path` records into a [`Discovery`].
+/// Every malformed, non-UTF-8, or unsupported entry-kind record increments `omitted`.
+pub fn parse_remote_meta_output(stdout: &[u8]) -> Discovery {
+    let mut out = Discovery::default();
     for entry in stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
-        let s = String::from_utf8_lossy(entry);
-        let mut parts = s.splitn(3, '\t');
-        let (Some(size), Some(mtime), Some(path)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let Ok(size) = size.parse::<u64>() else {
-            continue;
-        };
-        // %T@ is "secs.nanos" — truncate to whole seconds.
-        let mtime = mtime
-            .split('.')
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        let rel = path.strip_prefix("./").unwrap_or(path);
-        if !rel.is_empty() {
-            out.insert(PathBuf::from(rel), FileMeta { size, mtime });
+        match parse_remote_record(entry) {
+            Some((path, meta)) => {
+                out.meta.insert(path, meta);
+            }
+            None => {
+                out.omitted = out.omitted.saturating_add(1);
+            }
         }
     }
     out
@@ -185,17 +332,18 @@ mod tests {
     #[test]
     fn parse_meta_reads_size_mtime_path_and_truncates_subsecond() {
         let raw = b"1024\t1700000000.500\t./a.txt\x00\t\t\x00512\t1699999999\t./sub/b.bin\0";
-        let m = parse_remote_meta_output(raw);
-        assert_eq!(m.len(), 2);
+        let d = parse_remote_meta_output(raw);
+        assert_eq!(d.meta.len(), 2);
+        assert_eq!(d.omitted, 1);
         assert_eq!(
-            m[&PathBuf::from("a.txt")],
+            d.meta[&PathBuf::from("a.txt")],
             FileMeta {
                 size: 1024,
                 mtime: 1_700_000_000
             }
         );
         assert_eq!(
-            m[&PathBuf::from("sub/b.bin")],
+            d.meta[&PathBuf::from("sub/b.bin")],
             FileMeta {
                 size: 512,
                 mtime: 1_699_999_999
@@ -204,10 +352,150 @@ mod tests {
     }
 
     #[test]
-    fn parse_meta_skips_malformed_records() {
-        // missing fields / non-numeric size are dropped, not panicked on
-        let m = parse_remote_meta_output(b"notanumber\t123\t./x\0\0only-one-field\0");
-        assert!(m.is_empty());
+    fn parse_meta_counts_malformed_and_unsupported_records_as_omitted() {
+        let raw = b"notanumber\t123\t./x\0\0only-one-field\0f\t10\tbadtime\t./t\0f\t1\t1700000000\t./\0p\t0\t1700000000\t./fifo\0s\t0\t1700000000\t./sock\0\xff\xfe\0f\t42\t1700000001.9\t./ok\ttab.txt\0l\t3\t1700000002\t./lnk\0";
+        let d = parse_remote_meta_output(raw);
+        assert_eq!(d.meta.len(), 2);
+        assert_eq!(d.omitted, 7);
+        assert_eq!(d.meta[&PathBuf::from("ok\ttab.txt")].size, 42);
+        assert_eq!(d.meta[&PathBuf::from("lnk")].size, 3);
+    }
+
+    #[test]
+    fn interpret_remote_listing_handles_clean_partial_and_fatal_exit_codes() {
+        let good = b"f\t12\t1700000000.0\t./a.txt\0";
+        let ok = interpret_remote_listing("h", "/r", Some(0), good, b"").unwrap();
+        assert_eq!(ok.meta.len(), 1);
+        assert_eq!(ok.omitted, 0);
+
+        let partial = interpret_remote_listing(
+            "h",
+            "/r",
+            Some(1),
+            good,
+            b"find: './secret': Permission denied",
+        )
+        .unwrap();
+        assert_eq!(partial.meta.len(), 1);
+        assert_eq!(partial.omitted, 1);
+
+        let empty_partial = interpret_remote_listing(
+            "h",
+            "/r",
+            Some(1),
+            b"",
+            b"find: './secret': Permission denied",
+        )
+        .unwrap();
+        assert!(empty_partial.meta.is_empty());
+        assert_eq!(empty_partial.omitted, 1);
+
+        // Non-GNU find rejecting -printf (exit 1, empty stdout, usage stderr) is fatal Err.
+        assert!(interpret_remote_listing(
+            "h",
+            "/r",
+            Some(1),
+            b"",
+            b"find: -printf: unknown primary or operator",
+        )
+        .is_err());
+        assert!(interpret_remote_listing("h", "/r", Some(2), b"", b"no such dir").is_err());
+        assert!(interpret_remote_listing("h", "/r", Some(255), b"", b"ssh failed").is_err());
+        assert!(interpret_remote_listing("h", "/r", None, b"", b"killed").is_err());
+    }
+
+    #[test]
+    fn walk_local_meta_sets_omitted_on_walk_entry_stat_and_relativize_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "copia-walk-omit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("unreadable")).unwrap();
+        std::fs::write(base.join("good.txt"), b"ok").unwrap();
+        std::fs::write(base.join("statfail.txt"), b"fail").unwrap();
+
+        let unreadable_dir = base.join("unreadable");
+        let statfail_path = base.join("statfail.txt");
+        let outside_path = PathBuf::from("/outside-copia-root.txt");
+        let good_path = base.join("good.txt");
+        let root_copy = base.clone();
+
+        let d = walk_local_meta_with(
+            &base,
+            |dir| {
+                if dir == unreadable_dir {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected subdir walk error",
+                    ));
+                }
+                let mut entries = read_dir_paths(dir)?;
+                if dir == root_copy {
+                    entries.push(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected dir entry error",
+                    )));
+                    entries.push(Ok(outside_path.clone()));
+                }
+                Ok(entries)
+            },
+            |p| {
+                if p == statfail_path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected stat failure",
+                    ));
+                }
+                if p == outside_path {
+                    return std::fs::symlink_metadata(&good_path);
+                }
+                std::fs::symlink_metadata(p)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(d.meta.len(), 1);
+        assert!(d.meta.contains_key(&PathBuf::from("good.txt")));
+        assert_eq!(d.omitted, 4);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discover_local_with_meta_omits_uncarriable_kinds_without_blocking() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!(
+            "copia-meta-kinds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("regular.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink("regular.txt", base.join("link")).unwrap();
+        let made_fifo = std::process::Command::new("mkfifo")
+            .arg(base.join("pipe"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(made_fifo, "mkfifo must succeed");
+        let _sock = UnixListener::bind(base.join("sock")).expect("unix socket bind must succeed");
+
+        let d = discover_local_with_meta(&base).unwrap();
+        assert!(d.meta.contains_key(&PathBuf::from("regular.txt")));
+        assert!(d.meta.contains_key(&PathBuf::from("link")));
+        assert!(!d.meta.contains_key(&PathBuf::from("pipe")));
+        assert!(!d.meta.contains_key(&PathBuf::from("sock")));
+        assert_eq!(d.omitted, 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -216,12 +504,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("d")).unwrap();
         std::fs::write(base.join("d/f"), b"hello").unwrap();
-        let m = discover_local_with_meta(&base).unwrap();
-        assert_eq!(m[&PathBuf::from("d/f")].size, 5);
-        // set + read back the mtime at 1s granularity
+        let d = discover_local_with_meta(&base).unwrap();
+        assert_eq!(d.omitted, 0);
+        assert_eq!(d.meta[&PathBuf::from("d/f")].size, 5);
         set_local_mtime(&base.join("d/f"), 1_600_000_000).unwrap();
-        let m2 = discover_local_with_meta(&base).unwrap();
-        assert_eq!(m2[&PathBuf::from("d/f")].mtime, 1_600_000_000);
+        let d2 = discover_local_with_meta(&base).unwrap();
+        assert_eq!(d2.omitted, 0);
+        assert_eq!(d2.meta[&PathBuf::from("d/f")].mtime, 1_600_000_000);
         let _ = std::fs::remove_dir_all(&base);
     }
 
