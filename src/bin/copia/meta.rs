@@ -88,9 +88,12 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 ///
 /// `omitted` is copia's equivalent of rsync's `io_error` bit: any walk error,
 /// stat failure, entry kind that cannot be carried (FIFO/socket/device),
-/// malformed/non-UTF-8 remote listing record, or non-zero remote `find` exit
-/// increments `omitted`. Omissions are counted conservatively during discovery
-/// before `--exclude` filtering.
+/// malformed/non-UTF-8 remote listing record, or a remote `find` that exits 1
+/// with partial output or a walk-error diagnostic increments `omitted`. Any
+/// other failed remote listing (`cd` failure exit 2, ssh exit 255, death by
+/// signal, or exit 1 with empty stdout) is not a partial listing: it returns
+/// `Err` and the run aborts. Omissions are counted conservatively during
+/// discovery before `--exclude` filtering.
 ///
 /// On the **source** side, any non-zero count poisons `--delete` for the entire
 /// run, appears in the summary, and forces a non-zero exit code. On the
