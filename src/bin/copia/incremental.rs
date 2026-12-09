@@ -169,11 +169,37 @@ fn report_outcome(
     }
 }
 
+/// How many stale files a delete step removed. `None` after a failed remote
+/// delete: `rm -f` removes what it can and only reports the failures, so a
+/// partial run has deleted some files and the count is unknown, not zero.
+fn deleted_count(planned: usize, delete: &Result<(), String>) -> Option<usize> {
+    delete.as_ref().ok().map(|()| planned)
+}
+
+/// The `Complete:` summary line (without its leading newline).
+fn complete_line(
+    sent: u64,
+    skipped: usize,
+    deleted: Option<usize>,
+    failed: u64,
+    omitted: usize,
+) -> String {
+    let deleted = deleted.map_or_else(
+        || "delete count unknown".to_string(),
+        |n| format!("{n} deleted"),
+    );
+    format!(
+        "Complete: {sent} sent, {skipped} skipped, {deleted}, {failed} failed, {omitted} omitted"
+    )
+}
+
 /// Final report; errors if any file failed to transfer or any source entry was omitted.
+#[allow(clippy::too_many_arguments)]
 fn report(
     start: Instant,
     progress: &TransferProgress,
     plan: &SyncPlan,
+    deleted: Option<usize>,
     omitted: usize,
     src_desc: &str,
     dst_desc: &str,
@@ -182,12 +208,14 @@ fn report(
     let elapsed = start.elapsed();
     let tx = progress.bytes();
     println!(
-        "\nComplete: {} sent, {} skipped, {} deleted, {} failed, {} omitted",
-        progress.done(),
-        plan.skipped,
-        plan.delete.len(),
-        progress.failed(),
-        omitted
+        "\n{}",
+        complete_line(
+            progress.done(),
+            plan.skipped,
+            deleted,
+            progress.failed(),
+            omitted
+        )
     );
     println!(
         "Transferred {} in {:.1}s ({}/s)",
@@ -335,7 +363,7 @@ async fn run_remote(
         eprintln!("No files found.");
         return Ok(());
     }
-    let mut plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
     print_plan(&plan, omitted, opts.dry_run);
     if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
         return res;
@@ -355,28 +383,28 @@ async fn run_remote(
     );
     join_handles(handles).await;
 
-    let mut delete_error = None;
+    let mut delete_result = Ok(());
     if plan.delete_vetoed {
         eprintln!("IO error encountered ({omitted} omitted) — skipping file deletion");
     } else if !plan.delete.is_empty() {
-        if let Err(e) = apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await
-        {
+        delete_result =
+            apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
+        if let Err(e) = &delete_result {
             eprintln!("Delete failed on the destination: {e}");
-            // Nothing is known to be deleted, so the summary must not claim it.
-            plan.delete.clear();
-            delete_error = Some(e);
         }
     }
+    let deleted = deleted_count(plan.delete.len(), &delete_result);
     let reported = report(
         start,
         &progress,
         &plan,
+        deleted,
         omitted,
         &src_desc,
         &dst_desc,
         opts.verbose,
     );
-    match (reported, delete_error) {
+    match (reported, delete_result.err()) {
         (Err(e), _) => Err(e),
         (Ok(()), Some(e)) => Err(format!("stale-file delete failed: {e}").into()),
         (Ok(()), None) => Ok(()),
@@ -418,40 +446,46 @@ async fn apply_remote_deletes(
         }
         Dir::Push => {
             use std::fmt::Write as _;
-            use tokio::io::AsyncWriteExt;
             let mut list = String::new();
             for rel in dels {
                 let _ = writeln!(list, "{}/{}", remote_root, rel.display());
             }
-            let mut child = tokio::process::Command::new("ssh")
-                .arg(host)
-                .arg("xargs -d '\\n' rm -f --")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("could not spawn ssh for remote delete: {e}"))?;
-            let mut written = Ok(());
-            if let Some(mut stdin) = child.stdin.take() {
-                written = stdin.write_all(list.as_bytes()).await;
-                drop(stdin);
-            }
-            let out = child
-                .wait_with_output()
-                .await
-                .map_err(|e| format!("remote delete did not finish: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "remote delete exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            written.map_err(|e| format!("could not send the delete list over ssh: {e}"))?;
+            let mut cmd = tokio::process::Command::new("ssh");
+            cmd.arg(host).arg("xargs -d '\\n' rm -f --");
+            run_remote_rm(cmd, &list).await?;
         }
     }
     eprintln!("Deleted {} stale file(s) on the destination", dels.len());
     Ok(())
+}
+
+/// Feed `list` to `cmd` on stdin and require it to exit 0. Production passes
+/// `ssh host "xargs -d '\n' rm -f --"`; tests pass a stand-in.
+async fn run_remote_rm(mut cmd: tokio::process::Command, list: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not spawn ssh for remote delete: {e}"))?;
+    let mut written = Ok(());
+    if let Some(mut stdin) = child.stdin.take() {
+        written = stdin.write_all(list.as_bytes()).await;
+        drop(stdin);
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("remote delete did not finish: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "remote delete exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    written.map_err(|e| format!("could not send the delete list over ssh: {e}"))
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -519,6 +553,7 @@ async fn run_local(
         start,
         &progress,
         &plan,
+        Some(plan.delete.len()),
         omitted,
         &src.display().to_string(),
         &dst.display().to_string(),
@@ -799,6 +834,79 @@ mod tests {
             both.contains("1 file(s) failed")
                 && both.contains("2 source entry/entries omitted")
                 && both.contains("(deletions vetoed)")
+        );
+    }
+
+    /// `rm -f` removes what it can and reports only the failures, so a remote
+    /// delete that exits non-zero may have removed SOME files. The summary must
+    /// say the count is unknown, never `0 deleted`, and the error must surface.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_remote_delete_reports_the_count_as_unknown() {
+        let base = std::env::temp_dir().join(format!("copia-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::write(&a, b"stale").unwrap();
+        std::fs::write(&b, b"stale").unwrap();
+        let list = format!("{}\n{}\n", a.display(), b.display());
+
+        // Stand-in for `ssh host "xargs rm -f --"`: removes the first listed
+        // file, then fails, the way a partial `rm -f` does.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("read -r first && rm -f -- \"$first\"; exit 1")
+            .arg("fake-ssh");
+        let res = run_remote_rm(cmd, &list).await;
+
+        assert!(!a.exists(), "the first file should have been removed");
+        assert!(b.exists(), "the second file should have been left behind");
+        let err = res.clone().expect_err("a non-zero delete must be an error");
+        assert!(err.contains("remote delete exited with"), "{err}");
+
+        let line = complete_line(2, 0, deleted_count(2, &res), 0, 0);
+        assert!(
+            line.contains("delete count unknown"),
+            "a partial delete must say the count is unknown: {line}"
+        );
+        assert!(
+            !line.contains("0 deleted") && !line.contains("2 deleted"),
+            "the summary must not claim a count after a failed delete: {line}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A successful delete keeps the exact count in the summary.
+    #[test]
+    fn successful_delete_reports_the_planned_count() {
+        assert_eq!(deleted_count(3, &Ok(())), Some(3));
+        assert_eq!(
+            complete_line(1, 2, Some(3), 0, 0),
+            "Complete: 1 sent, 2 skipped, 3 deleted, 0 failed, 0 omitted"
+        );
+        assert_eq!(
+            deleted_count(3, &Err("boom".into())),
+            None,
+            "a failed delete has no known count"
+        );
+    }
+
+    /// The stdin write arm: a child that exits without reading the delete list
+    /// closes the pipe, so the write fails and must be reported as such. The
+    /// list is larger than a pipe buffer so the write cannot finish before the
+    /// child exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_rm_reports_a_closed_stdin_pipe() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("exit 0");
+        let list = "/some/stale/file\n".repeat(20_000);
+        let err = run_remote_rm(cmd, &list)
+            .await
+            .expect_err("an undelivered delete list must be an error");
+        assert!(
+            err.starts_with("could not send the delete list over ssh"),
+            "{err}"
         );
     }
 }

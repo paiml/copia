@@ -1026,10 +1026,12 @@ fn push_delete_nonzero_ssh_exit_is_a_failure() {
         stderr.contains("Delete failed on the destination") && stderr.contains("denied"),
         "stderr:\n{stderr}"
     );
+    // rm -f may have removed some files before failing, so the count is unknown.
     assert!(
-        stdout.contains("Complete: 1 sent, 0 skipped, 0 deleted, 0 failed, 0 omitted"),
+        stdout.contains("Complete: 1 sent, 0 skipped, delete count unknown, 0 failed, 0 omitted"),
         "stdout:\n{stdout}"
     );
+    assert!(!stdout.contains("0 deleted"), "stdout:\n{stdout}");
 
     fs::remove_dir_all(&base).ok();
 }
@@ -1061,7 +1063,8 @@ fn push_delete_ssh_spawn_failure_is_a_failure() {
         !stderr.contains("Deleted 1 stale file(s)"),
         "stderr:\n{stderr}"
     );
-    assert!(stdout.contains("0 deleted"), "stdout:\n{stdout}");
+    assert!(stdout.contains("delete count unknown"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("0 deleted"), "stdout:\n{stdout}");
 
     fs::remove_dir_all(&base).ok();
 }
