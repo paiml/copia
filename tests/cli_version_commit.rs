@@ -5,7 +5,23 @@
 mod git_sha;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
+
+fn run_isolated_git(dir: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com");
+    for var in git_sha::GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let st = cmd.status().expect("run git");
+    assert!(st.success(), "git {args:?} failed");
+}
 
 #[test]
 fn normalize_sha_accepts_7_to_64_hex_and_lowercases() {
@@ -33,7 +49,7 @@ fn normalize_sha_rejects_short_overlong_and_non_hex() {
 }
 
 #[test]
-fn parse_cargo_vcs_info_extracts_sha1_and_sha256() {
+fn parse_cargo_vcs_info_extracts_sha1_and_falls_through_to_sha256() {
     let sha1 = r#"{"git":{"sha1":"b80bdcc51d31e70f8e3c8f6be8b2c1bba1003875"},"path_in_vcs":""}"#;
     assert_eq!(
         git_sha::parse_cargo_vcs_info(sha1),
@@ -43,8 +59,16 @@ fn parse_cargo_vcs_info_extracts_sha1_and_sha256() {
     let sha256_json = format!(r#"{{"git":{{"sha256":"{sha256_val}"}}}}"#);
     assert_eq!(
         git_sha::parse_cargo_vcs_info(&sha256_json),
+        Some(sha256_val.clone())
+    );
+
+    // Malformed/null "sha1" must fall through to "sha256" rather than aborting.
+    let fallthrough = format!(r#"{{"git":{{"sha1":null,"sha256":"{sha256_val}"}}}}"#);
+    assert_eq!(
+        git_sha::parse_cargo_vcs_info(&fallthrough),
         Some(sha256_val)
     );
+
     assert_eq!(
         git_sha::parse_cargo_vcs_info(r#"{"git":{"sha1":"not-hex"}}"#),
         None
@@ -53,7 +77,7 @@ fn parse_cargo_vcs_info_extracts_sha1_and_sha256() {
 }
 
 #[test]
-fn resolve_git_sha_respects_priority_and_blocks_foreign_ci_sha() {
+fn resolve_git_sha_respects_priority_and_ignores_generic_or_foreign_env() {
     let env_all = HashMap::from([
         ("COPIA_GIT_COMMIT", "1111111"),
         ("COPIA_GIT_SHA", "2222222"),
@@ -70,29 +94,51 @@ fn resolve_git_sha_respects_priority_and_blocks_foreign_ci_sha() {
         Ok("1111111".to_string())
     );
 
-    // Local repo HEAD beats generic GIT_SHA and GITHUB_SHA.
-    let env_generic = HashMap::from([
+    let env_copia_sha = HashMap::from([("COPIA_GIT_SHA", "2222222")]);
+    assert_eq!(
+        git_sha::resolve_git_sha(
+            |k| env_copia_sha.get(k).map(|s| (*s).to_string()),
+            || Some("3333333".to_string()),
+            || Some("4444444".to_string()),
+        ),
+        Ok("2222222".to_string())
+    );
+
+    // Local repo HEAD beats .cargo_vcs_info.json and ambient CI env.
+    let env_ci = HashMap::from([
         ("GIT_SHA", "5555555"),
+        ("GIT_COMMIT", "7777777"),
         ("GITHUB_SHA", "6666666"),
         ("GITHUB_REPOSITORY", "paiml/copia"),
     ]);
     assert_eq!(
         git_sha::resolve_git_sha(
-            |k| env_generic.get(k).map(|s| (*s).to_string()),
+            |k| env_ci.get(k).map(|s| (*s).to_string()),
             || Some("3333333".to_string()),
             || Some("4444444".to_string()),
         ),
         Ok("3333333".to_string())
     );
 
-    // .cargo_vcs_info.json beats generic GIT_SHA and GITHUB_SHA in tarball installs.
+    // .cargo_vcs_info.json beats GITHUB_SHA in tarball installs.
     assert_eq!(
         git_sha::resolve_git_sha(
-            |k| env_generic.get(k).map(|s| (*s).to_string()),
+            |k| env_ci.get(k).map(|s| (*s).to_string()),
             || None,
             || Some("4444444".to_string()),
         ),
         Ok("4444444".to_string())
+    );
+
+    // Generic GIT_SHA / GIT_COMMIT alone are ignored (never stamp foreign builds).
+    let env_generic_only = HashMap::from([("GIT_SHA", "5555555"), ("GIT_COMMIT", "7777777")]);
+    assert_eq!(
+        git_sha::resolve_git_sha(
+            |k| env_generic_only.get(k).map(|s| (*s).to_string()),
+            || None,
+            || None,
+        ),
+        Ok("unknown".to_string())
     );
 
     // GITHUB_SHA is accepted ONLY when GITHUB_REPOSITORY == paiml/copia.
@@ -104,7 +150,7 @@ fn resolve_git_sha_respects_priority_and_blocks_foreign_ci_sha() {
         git_sha::resolve_git_sha(
             |k| env_copia_ci.get(k).map(|s| (*s).to_string()),
             || None,
-            || None
+            || None,
         ),
         Ok("6666666".to_string())
     );
@@ -127,8 +173,7 @@ fn resolve_git_sha_respects_priority_and_blocks_foreign_ci_sha() {
 fn resolve_git_sha_skips_invalid_env_values_and_enforces_require_commit() {
     let env = HashMap::from([
         ("COPIA_GIT_COMMIT", "not-a-sha"),
-        ("COPIA_GIT_SHA", "123"),
-        ("GIT_SHA", "ABCDEF9"),
+        ("COPIA_GIT_SHA", "ABCDEF9"),
     ]);
     assert_eq!(
         git_sha::resolve_git_sha(|k| env.get(k).map(|s| (*s).to_string()), || None, || None),
@@ -147,28 +192,19 @@ fn resolve_git_sha_skips_invalid_env_values_and_enforces_require_commit() {
 #[test]
 fn git_head_sha_refuses_enclosing_parent_repo_and_reads_vcs_info() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let run_git = |args: &[&str]| {
-        let st = Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
-            .expect("run git");
-        assert!(st.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-q"]);
+    run_isolated_git(dir.path(), &["init", "-q"]);
     std::fs::write(dir.path().join("README.md"), "root\n").expect("write");
-    run_git(&["add", "README.md"]);
-    run_git(&["commit", "-q", "-m", "initial"]);
+    run_isolated_git(dir.path(), &["add", "README.md"]);
+    run_isolated_git(dir.path(), &["commit", "-q", "-m", "initial"]);
 
-    // Root directory resolves its own commit.
+    // Root directory resolves its own commit (40-char SHA-1 or 64-char SHA-256).
     let root_sha = git_sha::git_head_sha(dir.path()).expect("root repo has HEAD");
-    assert_eq!(root_sha.len(), 40);
+    assert!(
+        root_sha.len() == 40 || root_sha.len() == 64,
+        "unexpected git commit hash length: {root_sha}"
+    );
 
-    // A nested subdirectory (e.g. vendored crate inside another repo) MUST NOT inherit parent HEAD.
+    // Nested subdirectory MUST NOT inherit parent HEAD.
     let nested = dir.path().join("vendor").join("copia-unpacked");
     std::fs::create_dir_all(&nested).expect("mkdir nested");
     assert_eq!(
@@ -201,25 +237,70 @@ fn git_head_sha_refuses_enclosing_parent_repo_and_reads_vcs_info() {
 }
 
 #[test]
-fn collect_rerun_paths_covers_packed_refs_and_new_commit_after_pack_refs() {
+fn git_head_sha_ignores_inherited_git_dir_env_in_subprocess() {
+    if let Ok(target) = std::env::var("COPIA_TEST_GIT_DIR_TARGET") {
+        assert!(
+            std::env::var_os("GIT_DIR").is_some(),
+            "child test must run with GIT_DIR inherited"
+        );
+        assert_eq!(
+            git_sha::git_head_sha(Path::new(&target)),
+            None,
+            "git_head_sha must ignore inherited GIT_DIR for non-git manifest dir"
+        );
+        return;
+    }
+
+    let parent = tempfile::tempdir().expect("parent tempdir");
+    run_isolated_git(parent.path(), &["init", "-q"]);
+    std::fs::write(parent.path().join("a.txt"), "1\n").expect("write");
+    run_isolated_git(parent.path(), &["add", "a.txt"]);
+    run_isolated_git(parent.path(), &["commit", "-q", "-m", "c1"]);
+
+    let standalone = tempfile::tempdir().expect("standalone non-git tempdir");
+    // Prove raw `git --show-toplevel` WITH `GIT_DIR=<parent>/.git` is fooled
+    // into succeeding on `standalone`, confirming the hazard is real.
+    let poisoned = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(standalone.path())
+        .env("GIT_DIR", parent.path().join(".git"))
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run poisoned git");
+    assert!(
+        poisoned.status.success(),
+        "expected poisoned GIT_DIR probe to succeed to prove test validity"
+    );
+
+    // Spawn a child copy of this test carrying `GIT_DIR=<parent>/.git` in its
+    // real process environment and prove `git_head_sha` strips it and returns None.
+    let child = Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "git_head_sha_ignores_inherited_git_dir_env_in_subprocess",
+        ])
+        .env("COPIA_TEST_GIT_DIR_TARGET", standalone.path())
+        .env("GIT_DIR", parent.path().join(".git"))
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("spawn child test");
+    assert!(
+        child.status.success(),
+        "child test with inherited GIT_DIR failed:\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
+#[test]
+fn collect_rerun_paths_covers_packed_refs_and_detached_head() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let run_git = |args: &[&str]| {
-        let st = Command::new("git")
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
-            .expect("run git");
-        assert!(st.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-q", "-b", "feat/packed-branch"]);
+    run_isolated_git(dir.path(), &["init", "-q"]);
+    run_isolated_git(dir.path(), &["checkout", "-q", "-b", "feat/packed-branch"]);
     std::fs::write(dir.path().join("a.txt"), "1\n").expect("write");
-    run_git(&["add", "a.txt"]);
-    run_git(&["commit", "-q", "-m", "c1"]);
-    run_git(&["pack-refs", "--all", "--prune"]);
+    run_isolated_git(dir.path(), &["add", "a.txt"]);
+    run_isolated_git(dir.path(), &["commit", "-q", "-m", "c1"]);
+    run_isolated_git(dir.path(), &["pack-refs", "--all", "--prune"]);
 
     // After pack-refs --all --prune, the loose ref file does NOT exist.
     let loose_ref = dir.path().join(".git/refs/heads/feat/packed-branch");
@@ -253,30 +334,55 @@ fn collect_rerun_paths_covers_packed_refs_and_new_commit_after_pack_refs() {
         paths.iter().all(|p| p.exists()),
         "every emitted rerun-if-changed path must exist to avoid perpetual rebuilds: {paths:?}"
     );
+
+    // Detached HEAD (e.g. tag checkout in CI release builds): HEAD contains raw SHA, no symbolic ref.
+    run_isolated_git(dir.path(), &["checkout", "-q", "--detach", "HEAD"]);
+    let detached_paths = git_sha::collect_rerun_paths(dir.path());
+    assert!(
+        detached_paths
+            .iter()
+            .any(|p| p.ends_with("HEAD") && !p.to_string_lossy().contains("logs")),
+        "detached HEAD must watch HEAD: {detached_paths:?}"
+    );
+    assert!(
+        detached_paths.iter().all(|p| p.exists()),
+        "every detached-HEAD rerun path must exist: {detached_paths:?}"
+    );
 }
 
 #[cfg(feature = "cli")]
 #[test]
-fn cli_version_embeds_expected_commit_sha() {
-    use std::path::Path;
-
+fn cli_version_embeds_independent_head_commit_sha() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let expected_sha = git_sha::resolve_git_sha(
-        |k| std::env::var(k).ok(),
-        || git_sha::git_head_sha(manifest_dir),
-        || git_sha::read_cargo_vcs_info(manifest_dir),
-    )
-    .expect("resolve expected git SHA");
 
-    let in_git_or_vcs = git_sha::is_manifest_git_root(manifest_dir)
-        || manifest_dir.join(".cargo_vcs_info.json").exists();
-    if in_git_or_vcs {
-        assert!(
-            (7..=64).contains(&expected_sha.len())
-                && expected_sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "git/vcs checkout must resolve a real hex SHA, got: {expected_sha}"
-        );
-    }
+    // Compute expected SHA independently of build.rs's COPIA_BUILD_GIT_SHA
+    // output (never reading COPIA_BUILD_GIT_SHA from the test environment!).
+    let independent_expected = std::env::var("COPIA_GIT_COMMIT")
+        .ok()
+        .or_else(|| std::env::var("COPIA_GIT_SHA").ok())
+        .and_then(|v| git_sha::normalize_sha(&v))
+        .or_else(|| {
+            if git_sha::is_manifest_git_root(manifest_dir) {
+                let mut cmd = Command::new("git");
+                cmd.args(["rev-parse", "HEAD"]).current_dir(manifest_dir);
+                for var in git_sha::GIT_ENV_VARS {
+                    cmd.env_remove(var);
+                }
+                let out = cmd.output().expect("run git rev-parse HEAD directly");
+                assert!(out.status.success(), "git rev-parse HEAD failed");
+                let sha = String::from_utf8(out.stdout)
+                    .expect("utf8 git SHA")
+                    .trim()
+                    .to_ascii_lowercase();
+                assert!(
+                    sha.len() == 40 || sha.len() == 64,
+                    "unexpected git HEAD sha: {sha}"
+                );
+                Some(sha)
+            } else {
+                git_sha::read_cargo_vcs_info(manifest_dir)
+            }
+        });
 
     for flag in ["--version", "-V"] {
         let out = Command::new(env!("CARGO_BIN_EXE_copia"))
@@ -289,6 +395,7 @@ fn cli_version_embeds_expected_commit_sha() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let expected_sha = independent_expected.as_deref().unwrap_or("unknown");
         let expected_line = format!(
             "copia {} (commit: {expected_sha})",
             env!("CARGO_PKG_VERSION")
@@ -296,10 +403,10 @@ fn cli_version_embeds_expected_commit_sha() {
         assert_eq!(
             stdout.trim(),
             expected_line,
-            "copia {flag} must report package version and commit SHA"
+            "copia {flag} must report package version and independently resolved commit SHA"
         );
-        if in_git_or_vcs {
-            let short7 = &expected_sha[..7];
+        if let Some(ref real_sha) = independent_expected {
+            let short7 = &real_sha[..7];
             assert!(
                 stdout.contains(short7) && !stdout.contains("unknown"),
                 "copia {flag} must contain 7-char prefix {short7}: {stdout}"

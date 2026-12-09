@@ -1,5 +1,5 @@
-//! Build script for `copia`: embeds the git commit SHA as `COPIA_GIT_SHA`
-//! so `copia --version` identifies the exact build commit (issue #74).
+//! Build script for `copia`: embeds the git commit SHA as `COPIA_BUILD_GIT_SHA`
+//! so `copia --version` identifies the build commit (issue #74).
 
 #[path = "build_support/git_sha.rs"]
 mod git_sha;
@@ -10,7 +10,6 @@ fn main() {
     for var in [
         "COPIA_GIT_COMMIT",
         "COPIA_GIT_SHA",
-        "GIT_SHA",
         "GITHUB_SHA",
         "GITHUB_REPOSITORY",
         "COPIA_REQUIRE_COMMIT",
@@ -28,7 +27,7 @@ fn main() {
         || git_sha::git_head_sha(manifest_dir),
         || git_sha::read_cargo_vcs_info(manifest_dir),
     ) {
-        Ok(sha) => println!("cargo:rustc-env=COPIA_GIT_SHA={sha}"),
+        Ok(sha) => println!("cargo:rustc-env=COPIA_BUILD_GIT_SHA={sha}"),
         Err(msg) => {
             eprintln!("error: {msg}");
             std::process::exit(1);

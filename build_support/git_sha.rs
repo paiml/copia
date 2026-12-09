@@ -1,8 +1,23 @@
 //! Pure git commit SHA resolution, `.cargo_vcs_info.json` parsing, and Cargo
 //! rerun-hint collection shared by `build.rs` and integration tests (issue #74).
+//!
+//! Note on working-tree cleanliness: this module reports the commit SHA of
+//! `HEAD` (or `.cargo_vcs_info.json`) without a `-dirty` suffix; clean-tree
+//! verification is enforced by the release pipeline.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Git environment variables cleared before invoking `git` so an enclosing
+/// repository's hook environment cannot redirect `--show-toplevel` or `HEAD`.
+pub const GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
 
 /// Normalize a candidate git commit SHA.
 ///
@@ -20,19 +35,22 @@ pub fn normalize_sha(raw: &str) -> Option<String> {
     }
 }
 
-/// Extract `git.sha1` (or `git.sha256`) from Cargo's `.cargo_vcs_info.json`
+fn extract_json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let idx = json.find(key)?;
+    let after_key = &json[idx + key.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let after_quote = after_colon.trim_start().strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    Some(&after_quote[..end])
+}
+
+/// Extract `git.sha1` or `git.sha256` from Cargo's `.cargo_vcs_info.json`
 /// without requiring external JSON build dependencies.
 #[must_use]
 pub fn parse_cargo_vcs_info(json: &str) -> Option<String> {
     for key in ["\"sha1\"", "\"sha256\""] {
-        if let Some(idx) = json.find(key) {
-            let after_key = &json[idx + key.len()..];
-            let after_colon = after_key.trim_start().strip_prefix(':')?;
-            let after_quote = after_colon.trim_start().strip_prefix('"')?;
-            let end = after_quote.find('"')?;
-            if let Some(sha) = normalize_sha(&after_quote[..end]) {
-                return Some(sha);
-            }
+        if let Some(sha) = extract_json_string_field(json, key).and_then(normalize_sha) {
+            return Some(sha);
         }
     }
     None
@@ -46,11 +64,14 @@ pub fn read_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
 }
 
 /// Resolve the build commit SHA in priority order:
-/// 1. `COPIA_GIT_COMMIT` / `COPIA_GIT_SHA` (explicit copia-scoped override)
+/// 1. `COPIA_GIT_COMMIT` / `COPIA_GIT_SHA` (explicit copia-namespaced overrides)
 /// 2. `get_git()` (`git rev-parse HEAD` verified to have `manifest_dir` as toplevel)
 /// 3. `get_vcs_info()` (`.cargo_vcs_info.json` from published crates.io tarballs)
-/// 4. `GIT_SHA` (explicit fallback when neither local checkout nor `.cargo_vcs_info.json` applies)
-/// 5. `GITHUB_SHA` ONLY when `GITHUB_REPOSITORY` matches `paiml/copia` (never stamps a foreign repo's SHA)
+/// 4. `GITHUB_SHA` ONLY when `GITHUB_REPOSITORY` matches `paiml/copia`
+///
+/// Generic unguarded environment variables (such as `GIT_COMMIT`, `GIT_SHA`,
+/// or `GITHUB_SHA` from another repository) are intentionally ignored so builds
+/// of `copia` inside another project's CI never embed a foreign commit SHA.
 ///
 /// When none yields a valid hex SHA, returns `Err` if `COPIA_REQUIRE_COMMIT=1`,
 /// otherwise falls back to `Ok("unknown")`.
@@ -80,9 +101,6 @@ where
     if let Some(sha) = get_vcs_info().and_then(|v| normalize_sha(&v)) {
         return Ok(sha);
     }
-    if let Some(sha) = get_env("GIT_SHA").and_then(|v| normalize_sha(&v)) {
-        return Ok(sha);
-    }
     let is_copia_ci = get_env("GITHUB_REPOSITORY")
         .is_some_and(|repo| repo.trim().eq_ignore_ascii_case("paiml/copia"));
     if is_copia_ci {
@@ -92,18 +110,19 @@ where
     }
     if get_env("COPIA_REQUIRE_COMMIT").as_deref() == Some("1") {
         return Err(
-            "COPIA_REQUIRE_COMMIT=1 but no valid git commit SHA found via COPIA_GIT_COMMIT, COPIA_GIT_SHA, local git HEAD, .cargo_vcs_info.json, GIT_SHA, or paiml/copia GITHUB_SHA",
+            "COPIA_REQUIRE_COMMIT=1 but no valid git commit SHA found via COPIA_GIT_COMMIT, COPIA_GIT_SHA, local git HEAD, .cargo_vcs_info.json, or paiml/copia GITHUB_SHA",
         );
     }
     Ok("unknown".to_string())
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(dir);
+    for var in GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -111,10 +130,8 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Return `true` only when `manifest_dir` itself is the git repository root
-/// (`git rev-parse --show-toplevel` canonicalizes to `manifest_dir`).
-///
-/// Prevents a vendored or unpacked crate inside an unrelated parent repository
-/// from inheriting that parent repository's commit SHA.
+/// (`git rev-parse --show-toplevel` canonicalizes to `manifest_dir`), with
+/// inherited `GIT_DIR` / `GIT_WORK_TREE` variables cleared.
 #[must_use]
 pub fn is_manifest_git_root(manifest_dir: &Path) -> bool {
     let Some(top_raw) = git_stdout(manifest_dir, &["rev-parse", "--show-toplevel"]) else {
