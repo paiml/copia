@@ -335,7 +335,7 @@ async fn run_remote(
         eprintln!("No files found.");
         return Ok(());
     }
-    let plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
+    let mut plan = build_plan(&src_meta, &dst_meta, &opts.excludes, opts.delete, omitted);
     print_plan(&plan, omitted, opts.dry_run);
     if let Some(res) = check_early_exit(src_meta.len(), &plan, omitted, opts.dry_run) {
         return res;
@@ -355,12 +355,19 @@ async fn run_remote(
     );
     join_handles(handles).await;
 
+    let mut delete_error = None;
     if plan.delete_vetoed {
         eprintln!("IO error encountered ({omitted} omitted) — skipping file deletion");
     } else if !plan.delete.is_empty() {
-        apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await;
+        if let Err(e) = apply_remote_deletes(dir, host, remote_root, local_root, &plan.delete).await
+        {
+            eprintln!("Delete failed on the destination: {e}");
+            // Nothing is known to be deleted, so the summary must not claim it.
+            plan.delete.clear();
+            delete_error = Some(e);
+        }
     }
-    report(
+    let reported = report(
         start,
         &progress,
         &plan,
@@ -368,7 +375,12 @@ async fn run_remote(
         &src_desc,
         &dst_desc,
         opts.verbose,
-    )
+    );
+    match (reported, delete_error) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Some(e)) => Err(format!("stale-file delete failed: {e}").into()),
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 /// Atomic pull: stream to a `.copia-tmp` sibling, rename into place, set mtime.
@@ -397,7 +409,7 @@ async fn apply_remote_deletes(
     remote_root: &str,
     local_root: &Path,
     dels: &[PathBuf],
-) {
+) -> Result<(), String> {
     match dir {
         Dir::Pull => {
             for rel in dels {
@@ -411,23 +423,35 @@ async fn apply_remote_deletes(
             for rel in dels {
                 let _ = writeln!(list, "{}/{}", remote_root, rel.display());
             }
-            if let Ok(mut child) = tokio::process::Command::new("ssh")
+            let mut child = tokio::process::Command::new("ssh")
                 .arg(host)
                 .arg("xargs -d '\\n' rm -f --")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(list.as_bytes()).await;
-                    drop(stdin);
-                }
-                let _ = child.wait_with_output().await;
+                .map_err(|e| format!("could not spawn ssh for remote delete: {e}"))?;
+            let mut written = Ok(());
+            if let Some(mut stdin) = child.stdin.take() {
+                written = stdin.write_all(list.as_bytes()).await;
+                drop(stdin);
             }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("remote delete did not finish: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "remote delete exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            written.map_err(|e| format!("could not send the delete list over ssh: {e}"))?;
         }
     }
     eprintln!("Deleted {} stale file(s) on the destination", dels.len());
+    Ok(())
 }
 
 #[allow(clippy::cast_possible_truncation)]
