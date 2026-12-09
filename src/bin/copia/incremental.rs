@@ -172,7 +172,12 @@ fn report_outcome(
 /// How many stale files a delete step removed. `None` after a failed remote
 /// delete: `rm -f` removes what it can and only reports the failures, so a
 /// partial run has deleted some files and the count is unknown, not zero.
-fn deleted_count(planned: usize, delete: &Result<(), String>) -> Option<usize> {
+/// A vetoed delete never ran, so it removed exactly zero files whatever was
+/// planned.
+fn deleted_count(planned: usize, vetoed: bool, delete: &Result<(), String>) -> Option<usize> {
+    if vetoed {
+        return Some(0);
+    }
     delete.as_ref().ok().map(|()| planned)
 }
 
@@ -393,7 +398,7 @@ async fn run_remote(
             eprintln!("Delete failed on the destination: {e}");
         }
     }
-    let deleted = deleted_count(plan.delete.len(), &delete_result);
+    let deleted = deleted_count(plan.delete.len(), plan.delete_vetoed, &delete_result);
     let reported = report(
         start,
         &progress,
@@ -469,15 +474,22 @@ async fn run_remote_rm(mut cmd: tokio::process::Command, list: &str) -> Result<(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not spawn ssh for remote delete: {e}"))?;
-    let mut written = Ok(());
-    if let Some(mut stdin) = child.stdin.take() {
-        written = stdin.write_all(list.as_bytes()).await;
-        drop(stdin);
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("remote delete did not finish: {e}"))?;
+    // Feed stdin and drain stderr at the same time: a child that writes more
+    // than a pipe buffer of errors before it has read the whole list blocks on
+    // stderr, stops reading stdin, and a sequential write-then-wait deadlocks.
+    let stdin = child.stdin.take();
+    let feed = async move {
+        match stdin {
+            Some(mut stdin) => {
+                let res = stdin.write_all(list.as_bytes()).await;
+                drop(stdin);
+                res
+            }
+            None => Ok(()),
+        }
+    };
+    let (written, waited) = tokio::join!(feed, child.wait_with_output());
+    let out = waited.map_err(|e| format!("remote delete did not finish: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "remote delete exited with {}: {}",
@@ -864,7 +876,7 @@ mod tests {
         let err = res.clone().expect_err("a non-zero delete must be an error");
         assert!(err.contains("remote delete exited with"), "{err}");
 
-        let line = complete_line(2, 0, deleted_count(2, &res), 0, 0);
+        let line = complete_line(2, 0, deleted_count(2, false, &res), 0, 0);
         assert!(
             line.contains("delete count unknown"),
             "a partial delete must say the count is unknown: {line}"
@@ -879,16 +891,58 @@ mod tests {
     /// A successful delete keeps the exact count in the summary.
     #[test]
     fn successful_delete_reports_the_planned_count() {
-        assert_eq!(deleted_count(3, &Ok(())), Some(3));
+        assert_eq!(deleted_count(3, false, &Ok(())), Some(3));
         assert_eq!(
             complete_line(1, 2, Some(3), 0, 0),
             "Complete: 1 sent, 2 skipped, 3 deleted, 0 failed, 0 omitted"
         );
         assert_eq!(
-            deleted_count(3, &Err("boom".into())),
+            deleted_count(3, false, &Err("boom".into())),
             None,
             "a failed delete has no known count"
         );
+    }
+
+    /// A vetoed delete never ran: the summary says `0 deleted`, never the
+    /// planned count, even though `delete_result` stays `Ok(())`.
+    #[test]
+    fn vetoed_delete_reports_zero_deleted() {
+        let deleted = deleted_count(5, true, &Ok(()));
+        assert_eq!(deleted, Some(0), "a vetoed delete removed nothing");
+        let line = complete_line(1, 0, deleted, 0, 2);
+        assert!(line.contains("0 deleted"), "{line}");
+        assert!(!line.contains("5 deleted"), "{line}");
+        assert_eq!(deleted_count(5, false, &Ok(())), Some(5));
+    }
+
+    /// Deadlock guard: a child that fills the stderr pipe BEFORE it reads stdin
+    /// stops the parent's stdin write, and the parent must be draining stderr
+    /// at the same time. Both the list and the stderr exceed a pipe buffer. Runs
+    /// on its own thread with a deadline so a regression fails instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn remote_rm_does_not_deadlock_on_large_stderr_and_stdin() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let res = rt.block_on(async {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c")
+                    .arg("head -c 300000 /dev/zero | tr '\\0' x >&2; cat >/dev/null; exit 1")
+                    .arg("fake-ssh");
+                let list = "/some/stale/file\n".repeat(20_000);
+                run_remote_rm(cmd, &list).await
+            });
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("run_remote_rm deadlocked: stdin write and stderr drain must be concurrent");
+        let err = res.expect_err("the stand-in exits 1");
+        assert!(err.contains("remote delete exited with"), "{err}");
     }
 
     /// The stdin write arm: a child that exits without reading the delete list
