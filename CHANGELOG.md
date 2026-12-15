@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- `copia --version` (and `-V`) shows the git commit the binary was built from.
+
+### Changed
+
+- `copia sync -r` exits non-zero when it skips a source entry. This also applies
+  without `--delete` and with `--dry-run`.
+- With `--delete`, a sync that skips a source entry deletes nothing on the
+  destination.
+- A sync that skips a source entry does not print "Already up to date".
+- x86-64 GNU Linux release binaries target the x86-64-v3 CPU level instead of the
+  build machine's CPU (copia#65).
+- The `Nightly` workflow (`.github/workflows/nightly.yml`) is removed.
+
+### Fixed
+
+- A failed remote delete during `copia sync --delete` over SSH exits non-zero.
+  The summary prints `delete count unknown` instead of a count.
+- Large-block delta weak checksums now agree with the fast rolling checksum.
+- `RollingChecksum::roll` gives the same digest as `RollingChecksum::new` for the
+  same window.
+- Trace output is still written after an earlier panic poisons the trace writer
+  lock.
+- The release workflow builds the `aarch64-unknown-linux-musl` archive. v0.3.0 did
+  not include it.
+
 ## [0.3.0] - 2026-08-23
 
 Archival becomes sovereign **for local trees**. copia was the rsync replacement
