@@ -3,6 +3,7 @@
 
 use super::plan::{FileMeta, MetaMap};
 use super::reconcile::{FileType, Fingerprint, FpMap};
+use super::remote_exec::remote_exec;
 use super::transfer::discover_local_files;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -256,8 +257,7 @@ pub async fn discover_remote_with_meta(
     remote_root: &str,
 ) -> Result<Discovery, Box<dyn std::error::Error>> {
     let escaped = remote_root.replace('\\', "\\\\").replace('\'', "\\'");
-    let output = tokio::process::Command::new("ssh")
-        .arg(host)
+    let output = tokio::process::Command::from(remote_exec(&[], host))
         .arg(format!(
             "cd $'{escaped}' || exit 2; LC_ALL=C find . ! -type d -printf '%y\\t%s\\t%T@\\t%p\\0'"
         ))

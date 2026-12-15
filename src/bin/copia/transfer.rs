@@ -1,6 +1,7 @@
 //! Low-level transfer primitives + helpers shared by the sync orchestration.
 //! Split out of `dir_sync` to keep each module within the size budget.
 
+use super::remote_exec::remote_exec;
 use std::path::{Path, PathBuf};
 use tracing::instrument;
 
@@ -122,8 +123,7 @@ pub async fn create_remote_dirs(
     }
 
     // Pipe directory list via stdin, read line-by-line and mkdir each
-    let mut child = tokio::process::Command::new("ssh")
-        .arg(host)
+    let mut child = tokio::process::Command::from(remote_exec(&[], host))
         .arg("xargs -d '\\n' mkdir -p")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -176,8 +176,7 @@ pub async fn transfer_file_to_remote(
     let escaped = remote_path.replace('\\', "\\\\").replace('\'', "\\'");
     let tmp_escaped = format!("{escaped}.copia-tmp");
     let touch = mtime.map_or(String::new(), |t| format!(" && touch -d @{t} $'{escaped}'"));
-    let mut child = tokio::process::Command::new("ssh")
-        .arg(host)
+    let mut child = tokio::process::Command::from(remote_exec(&[], host))
         .arg(format!(
             "cat > $'{tmp_escaped}' && mv -f $'{tmp_escaped}' $'{escaped}'{touch}"
         ))

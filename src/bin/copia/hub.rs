@@ -7,6 +7,7 @@
 
 use super::meta::discover_local_fingerprints;
 use super::reconcile::Fingerprint;
+use super::remote_exec::remote_exec;
 use super::wire::{read_frame, write_frame, Hash, Request, Response, VERSION};
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Write};
@@ -35,8 +36,8 @@ impl HubClient {
     /// Spawn the hub process and perform the version handshake.
     pub fn connect(target: &str) -> std::io::Result<Self> {
         let mut cmd = if let Some((host, root)) = split_target(target) {
-            let mut c = Command::new("ssh");
-            c.arg("-T").arg(host).arg("copia").arg("serve").arg(root);
+            let mut c = remote_exec(&["-T"], host);
+            c.arg("copia").arg("serve").arg(root);
             c
         } else {
             let exe = std::env::current_exe()?;

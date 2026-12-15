@@ -1,6 +1,7 @@
 //! Single-file sync (non-recursive) across the three directions. The recursive
 //! path lives in `incremental.rs`; this handles one file at a time.
 
+use super::remote_exec::remote_exec;
 use super::transfer::{format_bytes, transfer_file_to_remote};
 use super::{validate_block_size, FileLocation};
 use copia::async_sync::AsyncCopiaSync;
@@ -131,8 +132,7 @@ async fn run_sync_remote_to_local(
         eprintln!("Syncing {}:{} -> {}", host, remote_path, dest.display());
     }
 
-    let output = Command::new("ssh")
-        .arg(host)
+    let output = Command::from(remote_exec(&[], host))
         .arg(format!(
             "cat $'{}'",
             remote_path.replace('\\', "\\\\").replace('\'', "\\'")

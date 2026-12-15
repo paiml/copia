@@ -3,6 +3,7 @@
 //! and the parallel-transfer progress counters. The orchestration itself (quick
 //! check, planning, atomic delivery, delete, dry-run) lives in `incremental.rs`.
 
+use super::remote_exec::remote_exec;
 use super::transfer::format_bytes;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +34,7 @@ pub async fn transfer_file_from_remote(
     use tokio::io::AsyncWriteExt;
 
     let escaped = remote_path.replace('\\', "\\\\").replace('\'', "\\'");
-    let mut child = tokio::process::Command::new("ssh")
-        .arg(host)
+    let mut child = tokio::process::Command::from(remote_exec(&[], host))
         .arg(format!("cat $'{escaped}'"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
