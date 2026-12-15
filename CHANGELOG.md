@@ -10,55 +10,30 @@ and this project adheres to
 
 ### Added
 
-- **`copia --version` (and `-V`) prints the git commit the binary was built
-  from**: `copia <version> (commit: <sha>)`. The SHA comes from the git checkout,
-  or from `.cargo_vcs_info.json` in a published crate. When neither gives a valid
-  SHA, it prints `commit: unknown`.
+- `copia --version` (and `-V`) shows the git commit the binary was built from.
 
 ### Changed
 
-- **`copia sync -r` now exits non-zero when source discovery omits an entry.**
-  Omitted entries are an unreadable subdirectory, a stat or relativize
-  error, a FIFO, socket or device that cannot be carried, or a malformed remote
-  listing record. With `--delete`, the omission vetoes every deletion, so nothing
-  is deleted on the destination. Before, a partial inventory was treated as
-  complete: deletions ran and the run exited 0. The non-zero exit also applies to
-  a sync without `--delete`, and under `--dry-run`.
-- The "No files found." and "Already up to date" early exits are not taken when
-  entries were omitted, so the omission is reported. The plan line shows
-  `(vetoed: N omitted)` when deletions are vetoed, and `(N omitted)` otherwise.
-  The summary line shows the omitted count. The final error names
-  `(deletions vetoed)`.
-- The x86-64 release build no longer uses `target-cpu=native`. `.cargo/config.toml`
-  sets `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI2) for `x86_64-unknown-linux-gnu`
-  only; the repo config does not set it for `x86_64-unknown-linux-musl`. `native`
-  could produce binaries that stop with SIGILL on AVX2-only CPUs (copia#65).
-- The `Nightly` workflow (`.github/workflows/nightly.yml`) is removed. At v0.3.0 it
-  published cross-compiled prerelease binaries under the `nightly` tag.
-- `tokio` 1.52.3 → 1.54.1 for RUSTSEC-2026-0386 (`cargo deny check advisories`).
+- `copia sync -r` exits non-zero when it skips a source entry. This also applies
+  without `--delete` and with `--dry-run`.
+- With `--delete`, a sync that skips a source entry deletes nothing on the
+  destination.
+- A sync that skips a source entry does not print "Already up to date".
+- x86-64 GNU Linux release binaries target the x86-64-v3 CPU level instead of the
+  build machine's CPU (copia#65).
+- The `Nightly` workflow (`.github/workflows/nightly.yml`) is removed.
 
 ### Fixed
 
-- **`copia sync --delete` over SSH: a failed remote delete is an error.** Before,
-  the summary printed `Deleted N stale file(s)` and the run exited 0 even when
-  ssh, the stdin write or the remote `rm` failed. Now a failed remote delete
-  exits non-zero, and the summary reports `delete count unknown` instead of a
-  count, because `rm -f` may have removed some files before it failed.
-- **Delta weak checksum could wrap for large blocks.** `RollingChecksum::new`
-  accumulated its weighted sum in `u32`. For large blocks that sum can exceed
-  2^32 and wrap, depending on the byte contents. For example, an 8192-byte block
-  of `0xFF` has a true weighted sum of 8,557,424,640. When the sum wrapped, block
-  signatures could stop matching the delta matcher, and the delta could be all
-  literal data. The initial accumulators are now `u64`. `RollingChecksum::roll` also had a
-  wrapping subtraction that could make a rolled digest differ from `new()` at any
-  window size. That is fixed, so rolled digests change for smaller windows too.
-- **Trace output is written when the writer lock is poisoned.** An earlier panic
-  no longer drops the span record. A real write failure is still reported.
-- **aarch64-musl release binary.** The musl build stripped with the GNU strip
-  tool and failed after publish, so v0.3.0 shipped without the
-  `aarch64-unknown-linux-musl` archive. Each target now uses its own strip tool.
-  This fix is not in the v0.3.0 tag; the first release tagged from this change
-  is the first to carry that archive.
+- A failed remote delete during `copia sync --delete` over SSH exits non-zero.
+  The summary prints `delete count unknown` instead of a count.
+- Large-block delta weak checksums now agree with the fast rolling checksum.
+- `RollingChecksum::roll` gives the same digest as `RollingChecksum::new` for the
+  same window.
+- Trace output is still written after an earlier panic poisons the trace writer
+  lock.
+- The release workflow builds the `aarch64-unknown-linux-musl` archive. v0.3.0 did
+  not include it.
 
 ## [0.3.0] - 2026-08-23
 
