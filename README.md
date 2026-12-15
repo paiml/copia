@@ -46,7 +46,7 @@ contract_count: 13
 cargo install copia --features cli
 ```
 
-The `cli` feature builds the `copia` binary (it pulls in `async` + `tracing`). To embed the delta-transfer engine as a **library**, add `copia = "0.1"` (with `features = ["async"]` for the tokio engine) — see [docs.rs/copia](https://docs.rs/copia).
+The `cli` feature builds the `copia` binary (it pulls in `async` + `tracing`). To embed the delta-transfer engine as a **library**, add `copia = "0.4"` (with `features = ["async"]` for the tokio engine) — see [docs.rs/copia](https://docs.rs/copia).
 
 ## Usage
 

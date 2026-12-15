@@ -44,10 +44,12 @@ and this project adheres to
   ssh, the stdin write or the remote `rm` failed. Now a failed remote delete
   exits non-zero, and the summary reports `delete count unknown` instead of a
   count, because `rm -f` may have removed some files before it failed.
-- **Delta weak checksum for block sizes of 16 KiB and up.** `RollingChecksum::new`
-  accumulated its weighted sum in `u32`, which wrapped for these sizes, so block
-  signatures never matched the delta matcher and the delta was all literal data.
-  The initial accumulators are now `u64`. `RollingChecksum::roll` also had a
+- **Delta weak checksum could wrap for large blocks.** `RollingChecksum::new`
+  accumulated its weighted sum in `u32`. For large blocks that sum can exceed
+  2^32 and wrap, depending on the byte contents. For example, an 8192-byte block
+  of `0xFF` has a true weighted sum of 8,557,424,640. When the sum wrapped, block
+  signatures could stop matching the delta matcher, and the delta could be all
+  literal data. The initial accumulators are now `u64`. `RollingChecksum::roll` also had a
   wrapping subtraction that could make a rolled digest differ from `new()` at any
   window size. That is fixed, so rolled digests change for smaller windows too.
 - **Trace output is written when the writer lock is poisoned.** An earlier panic
