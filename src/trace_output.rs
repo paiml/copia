@@ -157,11 +157,15 @@ where
 
         match serde_json::to_string(&record) {
             Ok(json) => {
-                if let Ok(mut w) = self.writer.lock() {
-                    // GH-23: Log trace write failures instead of silently discarding
-                    if writeln!(w, "{json}").is_err() {
-                        eprintln!("Warning: failed to write trace record");
-                    }
+                // A poisoned lock means an earlier writer panicked; the writer
+                // is still usable, so recover it rather than drop the record.
+                let mut w = self
+                    .writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // GH-23: Log trace write failures instead of silently discarding
+                if writeln!(w, "{json}").is_err() {
+                    eprintln!("Warning: failed to write trace record");
                 }
             }
             Err(e) => {
@@ -288,6 +292,35 @@ mod tests {
         assert_eq!(parsed["span_id"], 1);
         assert_eq!(parsed["parent_span_id"], 0);
         assert_eq!(parsed["status_code"], "ok");
+    }
+
+    #[test]
+    fn poisoned_writer_still_emits_span_record() {
+        // A panic while the writer lock is held poisons it. The record must
+        // still reach the output instead of being dropped with no message.
+        let buf = SharedBuf::new();
+        let layer = CopiaTraceLayer::new(buf.clone());
+        let writer = Arc::clone(&layer.writer);
+        let _ = std::thread::spawn(move || {
+            let _guard = writer.lock();
+            panic!("poison the trace writer");
+        })
+        .join();
+        assert!(layer.writer.is_poisoned(), "setup: writer must be poisoned");
+
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("poisoned_op");
+            let _guard = span.enter();
+        });
+
+        let output = String::from_utf8(buf.contents()).unwrap_or_default();
+        let parsed: serde_json::Value =
+            serde_json::from_str(output.trim()).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed["span_name"], "poisoned_op",
+            "record dropped: {output:?}"
+        );
     }
 
     #[test]
