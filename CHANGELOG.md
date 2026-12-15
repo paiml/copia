@@ -6,6 +6,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- **`copia --version` (and `-V`) prints the git commit the binary was built
+  from**: `copia <version> (commit: <sha>)`. Outside a git checkout it prints
+  `commit: unknown`.
+
+### Changed
+
+- **`copia sync -r --delete` now exits non-zero when source discovery omits an
+  entry.** Omitted entries are an unreadable subdirectory, a stat or relativize
+  error, a FIFO, socket or device that cannot be carried, or a malformed remote
+  listing record. When this happens, `--delete` is vetoed: nothing is deleted on
+  the destination. Before, a partial inventory was treated as complete, deletions
+  ran, and the run exited 0. The veto also applies under `--dry-run`, which now
+  exits non-zero too.
+- The "No files found." and "Already up to date" early exits are not taken when
+  entries were omitted, so the omission is reported. Plan and summary lines show
+  the omitted count and `(deletions vetoed)` where applicable.
+- Release binaries are built for an x86-64-v3 (AVX2) baseline instead of
+  `target-cpu=native`. v0.3.0 was built with AVX-512 instructions enabled and
+  stopped with SIGILL on AVX2-only CPUs.
+- `tokio` 1.52.3 → 1.54.1 for RUSTSEC-2026-0386 (`cargo deny check advisories`).
+
+### Fixed
+
+- **`copia sync --delete` over SSH: a failed remote delete is an error.** Before,
+  the summary printed `Deleted N stale file(s)` and the run exited 0 even when
+  ssh, the stdin write or the remote `rm` failed. Now a failed remote delete
+  exits non-zero, and the summary reports 0 deleted. After a partial remote
+  delete it reports `delete count unknown`, because some files may already be gone.
+- **Delta weak checksum for block sizes of 16 KiB and up.** The rolling checksum
+  accumulator wrapped its `u32` for these sizes, so block signatures never matched
+  the delta matcher and the delta was all literal data. The accumulator is now
+  `u64`. Checksums for smaller windows are unchanged.
+- **Trace output is written when the writer lock is poisoned.** An earlier panic
+  no longer drops the span record. A real write failure is still reported.
+- **aarch64-musl release binary.** The musl build stripped with the GNU strip
+  tool and failed after publish, so v0.3.0 shipped without the
+  `aarch64-unknown-linux-musl` archive. Each target now uses its own strip tool.
+  This fix is not in the v0.3.0 tag; the first release tagged from this change
+  is the first to carry that archive.
+
 ## [0.3.0] - 2026-08-23
 
 Archival becomes sovereign **for local trees**. copia was the rsync replacement
