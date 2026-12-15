@@ -4,7 +4,10 @@
 //! listing, remote delete) starts the same program with `host` as its first
 //! argument. They all build that command here, so the program can be swapped
 //! with `COPIA_REMOTE_SHELL` (default `ssh`). A test can then point it at a
-//! small shim script instead of a real sshd.
+//! small shim script instead of a real sshd. An empty value is treated as
+//! unset. The value is a single program name or path, with no argument
+//! splitting: a value with spaces is looked up as one program name and fails
+//! with the OS error.
 
 use std::process::Command;
 
@@ -14,6 +17,7 @@ pub const REMOTE_SHELL_ENV: &str = "COPIA_REMOTE_SHELL";
 /// Start the remote shell for `host`, with `options` placed before the host
 /// (for example `-T`). The caller appends the remote arguments: the command
 /// line `ssh` would receive is `[options..] host [args..]`, unchanged.
+/// An empty `COPIA_REMOTE_SHELL` counts as unset.
 pub fn remote_exec(options: &[&str], host: &str) -> Command {
     let program = std::env::var_os(REMOTE_SHELL_ENV)
         .filter(|v| !v.is_empty())
@@ -44,6 +48,17 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var(REMOTE_SHELL_ENV);
         let cmd = remote_exec(&["-T"], "example-host");
+        assert_eq!(cmd.get_program(), "ssh");
+        assert_eq!(argv(&cmd), vec!["-T", "example-host"]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn empty_variable_builds_an_ssh_command() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var(REMOTE_SHELL_ENV, "");
+        let cmd = remote_exec(&["-T"], "example-host");
+        std::env::remove_var(REMOTE_SHELL_ENV);
         assert_eq!(cmd.get_program(), "ssh");
         assert_eq!(argv(&cmd), vec!["-T", "example-host"]);
     }
