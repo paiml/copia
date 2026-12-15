@@ -13,6 +13,7 @@ use super::meta::{
     discover_local_with_meta, discover_remote_with_meta, set_local_mtime, Discovery,
 };
 use super::plan::{build_plan, MetaMap, SyncPlan};
+use super::remote_exec::remote_exec;
 use super::transfer::{
     collect_dirs, create_remote_dirs, format_bytes, join_handles, transfer_file_to_remote,
     transfer_speed,
@@ -461,8 +462,8 @@ async fn apply_remote_deletes(
             for rel in dels {
                 let _ = writeln!(list, "{}/{}", remote_root, rel.display());
             }
-            let mut cmd = tokio::process::Command::new("ssh");
-            cmd.arg(host).arg("xargs -d '\\n' rm -f --");
+            let mut cmd = tokio::process::Command::from(remote_exec(&[], host));
+            cmd.arg("xargs -d '\\n' rm -f --");
             run_remote_rm(cmd, &list).await?;
         }
     }

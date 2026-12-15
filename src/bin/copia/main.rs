@@ -318,6 +318,7 @@ mod incremental;
 mod meta;
 mod plan;
 mod reconcile;
+mod remote_exec;
 mod serve;
 mod single_sync;
 mod transfer;
