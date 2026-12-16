@@ -352,3 +352,144 @@ fn the_harness_can_see_a_symlink_divergence() {
     );
     fs::remove_dir_all(&base).ok();
 }
+
+/// Transports the matrix runs. `local` copies to a local path. The two ssh
+/// lanes spell the destination or source as `host:path` and run the remote
+/// side through the `COPIA_REMOTE_SHELL` shim below, so no sshd is needed.
+const TRANSPORTS: &[&str] = &["local", "ssh-push", "ssh-pull"];
+
+/// Executed-case count, written as a literal on purpose: `3 * SHAPES.len()`
+/// would follow a removed shape and stay green. Change it only with the lists.
+const EXPECTED_CASES: usize = 3 * 8;
+
+/// (transport, shape) pairs where copia does NOT match rsync today. Each row is
+/// a defect. A fix must delete its row, and a new divergence must add one.
+/// Measured on main; see the PR body for the reason per row.
+const KNOWN_DIVERGENCES: &[(&str, &str)] = &[
+    ("ssh-push", "symlink-to-file"),
+    ("ssh-push", "symlink-to-dir"),
+    ("ssh-push", "dangling-symlink"),
+    ("ssh-push", "empty-dir"),
+    ("ssh-pull", "symlink-to-file"),
+    ("ssh-pull", "symlink-to-dir"),
+    ("ssh-pull", "dangling-symlink"),
+    ("ssh-pull", "empty-dir"),
+];
+
+/// A stand-in for ssh: drops the host argument and runs the rest with bash.
+/// copia's remote commands use bash's `$'...'` quoting, and sshd runs the
+/// login shell (bash on the CI runners), so dash would not run them.
+fn write_shim(dir: &Path) -> PathBuf {
+    let shim = dir.join("shim.sh");
+    fs::write(&shim, "#!/bin/sh\nshift\nexec bash -c \"$*\"\n").expect("write shim");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+    }
+    shim
+}
+
+/// Run copia and rsync over one (transport, shape). `Ok(true)` means copia's
+/// tree equals rsync's; `Ok(false)` is a divergence, including copia exiting
+/// non-zero where rsync succeeded. `Err` means the harness itself failed: rsync
+/// (the oracle) did not run, and that is never a known divergence.
+fn case_matches(transport: &str, shape: &str, shim: &Path) -> Result<bool, String> {
+    let base = tmp(&format!("m-{transport}-{shape}"));
+    let (src, c, r) = (base.join("src"), base.join("copia"), base.join("rsync"));
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::create_dir_all(&c).expect("mkdir copia dst");
+    fs::create_dir_all(&r).expect("mkdir rsync dst");
+    build_fixture(shape, &src);
+
+    let shim_s = shim.display().to_string();
+    let (src_s, c_s, r_s) = (
+        src.display().to_string(),
+        c.display().to_string(),
+        r.display().to_string(),
+    );
+    let mut copia = Command::new(copia_bin());
+    copia.arg("sync").arg("-r");
+    let mut rsync = Command::new("rsync");
+    rsync.arg("-a");
+    match transport {
+        "local" => {
+            copia.arg(&src_s).arg(&c_s);
+            rsync.arg(format!("{src_s}/")).arg(format!("{r_s}/"));
+        }
+        "ssh-push" => {
+            copia.env("COPIA_REMOTE_SHELL", shim).arg(&src_s);
+            copia.arg(format!("shimhost:{c_s}"));
+            rsync.args(["-e", shim_s.as_str()]);
+            rsync
+                .arg(format!("{src_s}/"))
+                .arg(format!("shimhost:{r_s}/"));
+        }
+        "ssh-pull" => {
+            copia
+                .env("COPIA_REMOTE_SHELL", shim)
+                .arg(format!("shimhost:{src_s}"));
+            copia.arg(&c_s);
+            rsync.args(["-e", shim_s.as_str()]);
+            rsync
+                .arg(format!("shimhost:{src_s}/"))
+                .arg(format!("{r_s}/"));
+        }
+        other => panic!("unknown transport: {other}"),
+    }
+
+    let oracle = rsync.output().expect("spawn rsync");
+    let verdict = if oracle.status.success() {
+        let copied = copia.output().expect("spawn copia");
+        Ok(copied.status.success() && describe(&c) == describe(&r))
+    } else {
+        Err(format!(
+            "rsync failed: {}",
+            String::from_utf8_lossy(&oracle.stderr).trim()
+        ))
+    };
+    fs::remove_dir_all(&base).ok();
+    verdict
+}
+
+/// Matrix: copia must match rsync on every (transport, shape) pair, except the
+/// rows of `KNOWN_DIVERGENCES`. Both directions are asserted exactly.
+#[test]
+fn copia_matches_rsync_over_every_transport_and_shape() {
+    if !have_rsync() {
+        return; // the_oracle_is_present already fails; do not double-report
+    }
+    let shim_dir = tmp("shim");
+    fs::create_dir_all(&shim_dir).expect("mkdir shim dir");
+    let shim = write_shim(&shim_dir);
+
+    let mut cases = 0usize;
+    let mut failures = Vec::new();
+    for &transport in TRANSPORTS {
+        for &shape in SHAPES {
+            cases += 1;
+            let known = KNOWN_DIVERGENCES.contains(&(transport, shape));
+            match case_matches(transport, shape, &shim) {
+                Err(e) => failures.push(format!("{transport} x {shape}: harness error: {e}")),
+                Ok(true) if known => failures.push(format!(
+                    "{transport} x {shape} now MATCHES rsync: delete its KNOWN_DIVERGENCES row"
+                )),
+                Ok(false) if !known => failures.push(format!(
+                    "{transport} x {shape} DIFFERS from rsync and is not in KNOWN_DIVERGENCES"
+                )),
+                Ok(_) => {}
+            }
+        }
+    }
+    fs::remove_dir_all(&shim_dir).ok();
+    assert_eq!(
+        cases, EXPECTED_CASES,
+        "executed {cases} cases, expected {EXPECTED_CASES}: a lane or shape was removed"
+    );
+    assert!(
+        failures.is_empty(),
+        "transport matrix failed on {} case(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+}
