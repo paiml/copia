@@ -46,6 +46,8 @@ jobs:
       # remote paths; they skip gracefully if unavailable (which would drop below
       # the floor and fail — by design).
       coverage_min: "95.0"
+      # `gate` and `runner-smells` run on a seat this repository can use.
+      light_jobs_on_tier2_gate: true
     secrets: inherit
 
   # Benchmarks: compile + smoke-run the criterion suite (async transfer engine)
