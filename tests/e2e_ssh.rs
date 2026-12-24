@@ -1,6 +1,7 @@
 //! End-to-end tests that drive the `copia` CLI binary against real SSH
 //! (localhost), so main.rs + the SSH transfer shims get covered by integration
-//! (they are not unit-testable). Skipped only if localhost SSH is unavailable.
+//! (they are not unit-testable). Without a working `ssh localhost` the SSH cases
+//! fail when `CI` is set; elsewhere they do not run and the tests still pass.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,6 +12,7 @@
     clippy::similar_names,
     clippy::unnecessary_literal_unwrap
 )]
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -38,24 +40,39 @@ fn ssh_probe() -> bool {
         .unwrap_or(false)
 }
 
-/// True if passwordless `ssh localhost` works — provisioning it once if needed.
-/// On dev boxes it already works (early return). In the CI clean-room container
-/// openssh is installed but `sshd` isn't running and no key exists, so we set it
-/// up. Three subtleties, all verified against the sovereign-ci container: keys and
+/// The setup below writes SSH configuration and keys for a throw-away machine, so
+/// it runs only as root in a container. No variable switches it on anywhere else.
+fn may_provision(dockerenv: bool, containerenv: bool, uid: &str) -> bool {
+    (dockerenv || containerenv) && uid == "0"
+}
+
+/// Sets up `sshd` and a `localhost` key where [`may_provision`] allows it. In the
+/// CI container openssh is installed but `sshd` isn't running and no key exists.
+/// Three subtleties, all verified against the sovereign-ci container: keys and
 /// `authorized_keys` must live in the login user's passwd home (from `getent`),
 /// not `$HOME` — GitHub Actions sets `$HOME` to `/github/home` for container jobs
 /// but `sshd` and bare `ssh` resolve `~` from the passwd database (`/root`); the
 /// stock image may ship `PermitRootLogin no`, so a drop-in enables key-only root
 /// login; and a system-wide client config under `/etc/ssh/ssh_config.d` relaxes
 /// host-key checking and pins the identity for `localhost`, so copia's bare
-/// `ssh localhost` runs non-interactively. Returns false (SSH tests skip) on failure.
-fn ssh_localhost_ok() -> bool {
-    static READY: OnceLock<bool> = OnceLock::new();
-    *READY.get_or_init(|| {
-        if ssh_probe() {
-            return true;
-        }
-        let script = r#"
+/// `ssh localhost` runs non-interactively.
+fn provision() {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if !may_provision(
+        Path::new("/.dockerenv").exists(),
+        Path::new("/run/.containerenv").exists(),
+        &uid,
+    ) {
+        return;
+    }
+    let script = r#"
+# Another test process may have finished the setup while this one waited.
+ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -o ConnectTimeout=5 localhost true 2>/dev/null && exit 0
 RH=$(getent passwd "$(id -un)" | cut -d: -f6); [ -n "$RH" ] || RH="${HOME:-/root}"
 mkdir -p /etc/ssh/sshd_config.d /etc/ssh/ssh_config.d 2>/dev/null
 printf 'PermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' \
@@ -72,10 +89,58 @@ mkdir -p "$RH/.ssh" && chmod 700 "$RH/.ssh"
 cat "$RH/.ssh/id_ed25519.pub" >> "$RH/.ssh/authorized_keys" 2>/dev/null
 chmod 600 "$RH/.ssh/authorized_keys" 2>/dev/null
 "#;
-        let _ = Command::new("sh").arg("-c").arg(script).status();
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        ssh_probe()
-    })
+    // nextest runs each test in its own process, so the lock is a file. `-o`
+    // keeps the lock from being inherited by the `sshd` the script starts.
+    let _ = Command::new("flock")
+        .args(["-o", "/run/copia-ssh-setup.lock", "sh", "-c", script])
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+}
+
+/// True if passwordless `ssh localhost` works, after [`provision`] if it did not.
+///
+/// # Panics
+/// If it does not work and `CI` is set: CI must not pass without the SSH cases.
+fn ssh_localhost_ok() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    let in_ci = std::env::var_os("CI").is_some();
+    let ready = *READY.get_or_init(|| {
+        if ssh_probe() {
+            return true;
+        }
+        provision();
+        let ready = ssh_probe();
+        if !ready && !in_ci {
+            // Not `eprintln!`: the test harness captures that for passing tests.
+            let _ = writeln!(
+                std::io::stderr(),
+                "\nSSH cases did NOT run: `ssh localhost` does not work here. To run them, \
+                 run the tests as root in a throw-away container with openssh installed, \
+                 or on a machine where `ssh localhost` already works without a password."
+            );
+        }
+        ready
+    });
+    assert!(
+        ready || !in_ci,
+        "CI is set but `ssh localhost` does not work, so the SSH cases cannot run"
+    );
+    ready
+}
+
+#[test]
+fn provisioning_needs_a_container_and_root() {
+    for dockerenv in [false, true] {
+        for containerenv in [false, true] {
+            for uid in ["0", "1000", ""] {
+                assert_eq!(
+                    may_provision(dockerenv, containerenv, uid),
+                    (dockerenv || containerenv) && uid == "0",
+                    "dockerenv={dockerenv} containerenv={containerenv} uid={uid:?}"
+                );
+            }
+        }
+    }
 }
 
 fn tmp(tag: &str) -> std::path::PathBuf {
@@ -111,7 +176,6 @@ fn e2e_cli_version_and_help() {
 #[test]
 fn e2e_recursive_pull_via_ssh_localhost() {
     if !ssh_localhost_ok() {
-        eprintln!("skip e2e_pull: localhost ssh unavailable");
         return;
     }
     let base = tmp("pull");
@@ -141,7 +205,6 @@ fn e2e_recursive_pull_via_ssh_localhost() {
 #[test]
 fn e2e_recursive_push_via_ssh_localhost() {
     if !ssh_localhost_ok() {
-        eprintln!("skip e2e_push: localhost ssh unavailable");
         return;
     }
     let base = tmp("push");
@@ -319,7 +382,6 @@ fn e2e_empty_and_error_paths() {
 #[test]
 fn e2e_single_file_local_to_remote_ssh() {
     if !ssh_localhost_ok() {
-        eprintln!("skip: localhost ssh unavailable");
         return;
     }
     let base = tmp("l2r");
@@ -400,14 +462,9 @@ fn e2e_signature_delta_patch_default_output_paths() {
     std::fs::remove_dir_all(&base).ok();
 }
 
-// CI note: these SSH e2e tests self-provision sshd + localhost keys in the
-// sovereign-ci container (openssh baked in) so the SSH-transport paths are
-// covered rather than skipped.
-
 #[test]
 fn e2e_incremental_push_idempotent_delete_verbose() {
     if !ssh_localhost_ok() {
-        eprintln!("skip: no localhost ssh");
         return;
     }
     let base = tmp("incr-push");
@@ -454,7 +511,6 @@ fn e2e_incremental_push_idempotent_delete_verbose() {
 #[test]
 fn e2e_incremental_pull_delete() {
     if !ssh_localhost_ok() {
-        eprintln!("skip: no localhost ssh");
         return;
     }
     let base = tmp("incr-pull");
@@ -487,7 +543,6 @@ fn e2e_incremental_pull_delete() {
 #[cfg(unix)]
 fn e2e_pull_fifo_omission_vetoes_delete() {
     if !ssh_localhost_ok() {
-        eprintln!("skip: no localhost ssh");
         return;
     }
     let base = tmp("pull-omit");

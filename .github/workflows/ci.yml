@@ -39,8 +39,7 @@ jobs:
       test_args: "--features cli --bins --tests"
       # HARD 95% coverage floor (build-system audit gap #1 ratchet). Requires
       # `ssh localhost` in the coverage env so the e2e SSH tests exercise the
-      # remote paths; they skip gracefully if unavailable (which would drop below
-      # the floor and fail — by design).
+      # remote paths; with CI set they fail if it is unavailable.
       coverage_min: "95.0"
     secrets: inherit
 
