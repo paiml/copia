@@ -41,6 +41,8 @@ jobs:
       # `ssh localhost` in the coverage env so the e2e SSH tests exercise the
       # remote paths; with CI set they fail if it is unavailable.
       coverage_min: "95.0"
+      # `gate` and `runner-smells` run on a seat this repository can use.
+      light_jobs_on_tier2_gate: true
     secrets: inherit
 
   # Benchmarks: compile + smoke-run the criterion suite (async transfer engine)
