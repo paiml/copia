@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The ssh tests set up their server only in a container. With `CI` set, they fail
+  when `ssh localhost` does not work.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
