@@ -31,6 +31,10 @@ jobs:
       # Few deps, short cold build — break-even candidate for hit-rate signal.
       enable_sccache: true
       use_nextest: true
+      # The coverage job runs the whole suite as well (447 tests in each of the two jobs), so the
+      # separate test job is skipped and `ci / gate` takes coverage as the test verdict: a coverage
+      # run that fails, is cancelled or is skipped is RED there.
+      test_via_coverage: true
       # Cover ALL targets: --lib (library) + --bins (bin #[cfg(test)] unit tests)
       # + --tests (tests/e2e_ssh.rs drives the CLI binary against `ssh localhost`,
       # covering main.rs + the SSH shims that are integration-tested, not unit).
@@ -49,7 +53,7 @@ jobs:
   # so a broken/removed benchmark fails the PR. `-- --test` runs each bench once
   # (no timing), keeping it fast. Provable-contract schemas + falsification tests
   # are enforced separately: `pv validate` is run below and the falsification
-  # #[test]s (tests/contract_falsification.rs) run in the reusable `ci / test`.
+  # #[test]s (tests/contract_falsification.rs) run in the reusable `ci / coverage`.
   benchmarks:
     name: benchmarks
     # #70: benches/rsync_comparison.rs runs the real rsync. [self-hosted, clean-room]
